@@ -821,7 +821,7 @@ fn joining() -> (Core, ScopeId, ScopeId, ScopeId, Instant) {
         remote,
         New::Process {
             pid: 20,
-            role: Role::Stream,
+            role: Role::Stream { session: false },
         },
         start,
     );
@@ -841,6 +841,7 @@ fn a_streams_channel_that_ends_before_it_got_through_fails_the_transfer() {
         channel,
         worker: remote,
         late: None,
+        session: false,
     });
     assert_eq!(core.ending(ROOT), Some(&cause));
     let actions = core.take();
@@ -869,6 +870,7 @@ fn a_streams_channel_that_ended_is_the_cause_whatever_its_peer_said() {
             channel,
             worker: remote,
             late: None,
+            session: false,
         }))
     );
 
@@ -901,6 +903,7 @@ fn a_streams_channel_that_never_gets_through_fails_the_transfer() {
             channel,
             worker: remote,
             late: Some(secs(30)),
+            session: false,
         }))
     );
     let actions = core.take();
@@ -947,6 +950,43 @@ fn a_channel_not_through_is_killed_as_the_transfer_stops() {
         assert_eq!(
             core.take().contains(&Action::Signal(channel, Signal::Kill)),
             !through
+        );
+    }
+}
+
+/// A stream's session that the client waited for as a channel, which one
+/// refused fails nothing for, as the transfer goes on with fewer, fails it
+/// once it carries the stream, until the server says it has it.
+#[test]
+fn a_channel_that_carries_a_stream_is_the_streams_from_then_on() {
+    for (carries, has) in [(false, false), (true, false), (true, true)] {
+        let (mut core, remote, stream, _, start) = joining();
+        core.through(stream);
+        let channel = core.open(
+            remote,
+            New::Process {
+                pid: 21,
+                role: Role::Channel,
+            },
+            start,
+        );
+        if carries {
+            core.carries(channel, start);
+        }
+        if has {
+            core.started();
+        }
+        core.exited(channel, start);
+        let cause = Reason::Failed(Cause::Unjoined {
+            channel,
+            worker: remote,
+            late: None,
+            session: true,
+        });
+        assert_eq!(
+            core.ending(ROOT),
+            (carries && !has).then_some(&cause),
+            "carries: {carries}, has: {has}"
         );
     }
 }

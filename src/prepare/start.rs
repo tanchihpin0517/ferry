@@ -173,7 +173,7 @@ impl Started {
     }
 }
 
-/// A server told to go on: the stream to it is yet to be made.
+/// A server whose root is agreed to: the stream to it is yet to be made.
 pub struct Going {
     pub side: follow::Side,
     welcome: Welcome,
@@ -191,15 +191,20 @@ impl Going {
             worker: self.side.worker.clone(),
         }
     }
+
+    /// Tells it to go on, kept by `guard`, its `streams` to come, or on
+    /// their way.
+    pub fn proceed(&self, guard: Guard, streams: u8) -> Result<()> {
+        self.side
+            .control
+            .sender()
+            .send(&Control::Proceed(Proceed { guard, streams }))
+            .with_context(|| format!("tell {} to go on", self.side.name))
+    }
 }
 
-/// Tells a started server to go on, kept by `guard`, its `streams` to come.
-pub fn proceed(
-    started: Started,
-    guard: Guard,
-    streams: u8,
-    options: &RemoteOptions,
-) -> Result<Going> {
+/// A started server as the stream reaches it.
+pub fn going(started: Started, options: &RemoteOptions) -> Result<Going> {
     let Started {
         name,
         transport,
@@ -210,10 +215,6 @@ pub fn proceed(
         sudo,
         ..
     } = started;
-    control
-        .sender()
-        .send(&Control::Proceed(Proceed { guard, streams }))
-        .with_context(|| format!("tell {name} to go on"))?;
     let socket = std::str::from_utf8(&welcome.socket)
         .with_context(|| format!("the socket of {name} is not UTF-8"))?;
     let mut join = vec!["server", "--join", socket];

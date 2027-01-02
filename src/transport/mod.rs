@@ -108,6 +108,21 @@ pub struct Held {
     told: Mutex<Option<std::time::Instant>>,
 }
 
+#[cfg(test)]
+impl Held {
+    /// A host no one logged in to, for a test.
+    fn detached(host: &str, configured: ssh::Configured) -> Result<Self> {
+        Ok(Self {
+            ssh: Ssh::new(host, configured, &Scope::new()?)?,
+            holder: None,
+            host: Node::detached()?,
+            link: Node::detached()?,
+            heard: Arc::new(Mutex::new(None)),
+            told: Mutex::new(None),
+        })
+    }
+}
+
 /// How often, at most, the client's monitor is told that word came from a
 /// host: it judges silences of seconds, and what comes of a dry run's
 /// listing is a packet for every path, each an event for it, where the
@@ -316,9 +331,8 @@ impl Transport {
     /// joining process writes it as it starts, after what the shell printed.
     /// One SSH would not forward fails with [`NotForwarded`]; one on which
     /// the mark does not come within the silence fails too, and is ended, as
-    /// where `ssh` waits for a password. What carries
-    /// it is a scope of `under`'s, `name`d, and is ended with it, until the
-    /// mark comes.
+    /// where `ssh` waits for a password. What carries it is a scope of
+    /// `under`'s, `name`d, and is ended with it, until the mark comes.
     fn connect(&self, reach: &Reach, under: &Node, name: &str) -> Result<Wire> {
         let (mut wire, carrier) = match reach {
             Reach::Socket(socket) => self.straight(socket, under, name)?,
@@ -355,9 +369,18 @@ impl Transport {
         }
         if !skipped.found {
             wire.end();
-            match (self, join) {
-                (Self::Ssh(_), false) => return Err(NotForwarded.into()),
-                _ => bail!("{}: a channel ended before it started", self.place()),
+            match (self, reach) {
+                (Self::Ssh(_), Reach::Socket(_) | Reach::Port { .. }) => {
+                    return Err(NotForwarded.into());
+                }
+                // Each is a session then.
+                (_, Reach::Join(_)) => bail!(
+                    "{}: a channel ended before it started, as where {NO_MORE_SESSIONS}",
+                    self.place()
+                ),
+                (Self::Local(_), _) => {
+                    bail!("{}: a channel ended before it started", self.place())
+                }
             }
         }
         wire.within(None);
@@ -500,6 +523,10 @@ pub enum Half {
     There { command: Command, opens: Opens },
 }
 
+/// Why `sshd` may refuse a session, as messages say it after "as where".
+pub const NO_MORE_SESSIONS: &str =
+    "sshd's MaxSessions lets the SSH connection have no more sessions";
+
 /// What a stream's channel to a host's server carries first, to reach it.
 pub enum Opens {
     /// The byte that says it came straight to its socket.
@@ -508,6 +535,13 @@ pub enum Opens {
     Secret(String),
     /// Nothing: a joining process reaches it.
     Joining,
+}
+
+impl Opens {
+    /// Whether a joining process reaches it, in a session of its own.
+    pub fn joins(&self) -> bool {
+        matches!(self, Self::Joining)
+    }
 }
 
 /// Starts `command`, a channel to what listens at the far end, as
@@ -519,8 +553,8 @@ fn channel(command: Command, under: &Node, name: &str) -> Result<(Wire, Option<N
 
 /// Starts `command`, whose input and output are the wire to a program at
 /// the far end, the process carrying it, which is given as well, as the
-/// client's monitor has it: what it reads and writes is a scope of the client's monitor under `under`, in the role it has,
-/// `name`d, so that its waits end as that does: a server whose SSH
+/// client's monitor has it: what it reads and writes is a scope of the
+/// client's monitor under `under`, in the role it has, `name`d, so that its waits end as that does: a server whose SSH
 /// connection is gone is let go of without waiting for its pipe to end, as
 /// a ControlMaster that stopped answering still holds the pipe's other end,
 /// which `ssh` handed it.

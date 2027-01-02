@@ -128,6 +128,12 @@ impl Child {
         }
     }
 
+    /// The scope of what waits for something else only while it runs: ended
+    /// as it exits.
+    pub fn running(&self) -> &Scope {
+        &self.shared.exited
+    }
+
     /// Waits for it to end until `deadline`: how it ended, if it did.
     pub fn wait_until(&self, deadline: Instant) -> Option<ExitStatus> {
         let mut status = self.shared.status.lock().expect("not poisoned");

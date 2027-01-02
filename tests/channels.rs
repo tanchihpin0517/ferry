@@ -55,16 +55,29 @@ impl Sides {
 
     /// What a failure names the `n`th channel by: a stream's, with the
     /// server it reaches, but between hosts, where the two `ssh`s of a
-    /// stream take their numbers in any order.
-    fn channel(self, n: usize) -> &'static str {
+    /// stream take their numbers in any order. One that joins through the
+    /// shell is a session.
+    fn channel(self, way: Way, n: usize) -> String {
         if n <= 2 * self.links() {
-            return "a channel";
+            return "a channel".to_owned();
         }
-        match self {
-            Self::Push => "the stream's channel to the Destination on ",
-            Self::Pull => "the stream's channel to the Source on ",
-            Self::Between => "the stream's channel to the ",
-        }
+        let server = match self {
+            Self::Push => "the Destination on ",
+            Self::Pull => "the Source on ",
+            Self::Between => "the ",
+        };
+        let what = match way {
+            Way::Forward => "channel",
+            Way::Join => "session",
+        };
+        format!("the stream's {what} to {server}")
+    }
+
+    /// Whether the transfer does without the `n`th channel, should it alone
+    /// not open: one of its streams, where each is a session, which `sshd`
+    /// may refuse, and one server is on this machine; see `start_channels`.
+    fn does_without(self, way: Way, n: usize) -> bool {
+        way == Way::Join && self != Self::Between && n > 2 * self.links()
     }
 }
 
@@ -272,18 +285,62 @@ fn a_transfer_opens_the_channels_counted_here() {
     });
 }
 
+/// What a transfer that went on with one stream of its two said, and that it
+/// copied all there is.
+#[track_caller]
+fn went_on_with_one(ferry: &Ferry, status: ExitStatus) {
+    let said = ferry.said();
+    assert!(status.success(), "{}: {said}", ferry.what);
+    assert!(said.contains("goes on with 1"), "{}: {said}", ferry.what);
+    let copied = fs::read(ferry.path().join("destination/file")).unwrap();
+    assert_eq!(copied, b"content", "{}", ferry.what);
+}
+
 /// Whichever channel does not open, the transfer fails at once, and says
-/// which: no server is waited for that waits for a stream never to come.
+/// which: no server is waited for that waits for a stream never to come;
+/// but for a stream it can do without, without which it goes on.
 #[test]
 fn a_channel_that_does_not_open_fails_the_transfer() {
     each(&every_channel(), |&(way, sides, n)| {
         let mut ferry = Ferry::start(way, sides, &[n], "fail", 30, false);
         let status = ferry.ended(PATIENCE);
+        if sides.does_without(way, n) {
+            return went_on_with_one(&ferry, status);
+        }
         let said = ferry.said();
         assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
         let last = said.lines().last().unwrap_or_default();
-        let why = sides.channel(n);
+        let why = sides.channel(way, n);
+        assert!(last.contains(&why), "{}: {said}", ferry.what);
+        if why.contains("session") {
+            assert!(last.contains("MaxSessions"), "{}: {said}", ferry.what);
+        }
+    });
+}
+
+/// With no stream at all, whose sessions are refused, or never start, the
+/// transfer fails, and says so.
+#[test]
+fn a_transfer_with_no_stream_left_fails() {
+    let cases = [Sides::Push, Sides::Pull]
+        .into_iter()
+        .flat_map(|sides| {
+            [
+                (sides, "fail", "MaxSessions"),
+                (sides, "stick", "within 3 s"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    each(&cases, |&(sides, how, why)| {
+        let silence = if how == "fail" { 30 } else { 3 };
+        let mut ferry = Ferry::start(Way::Join, sides, &[3, 4], how, silence, false);
+        let status = ferry.ended(PATIENCE);
+        let said = ferry.said();
+        assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
+        let last = said.lines().last().unwrap_or_default();
+        assert!(last.contains("no session"), "{}: {said}", ferry.what);
         assert!(last.contains(why), "{}: {said}", ferry.what);
+        assert_eq!(ferry.end_stuck(), [""; 0], "{}: {said}", ferry.what);
     });
 }
 
@@ -305,14 +362,17 @@ fn a_channel_that_never_gets_through_is_given_up_on() {
         let mut ferry = Ferry::start(way, sides, &[n], "stick", 3, false);
         let status = ferry.ended(PATIENCE);
         let said = ferry.said();
+        assert_eq!(ferry.end_stuck(), [""; 0], "{}: {said}", ferry.what);
+        if sides.does_without(way, n) {
+            return went_on_with_one(&ferry, status);
+        }
         assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
         let last = said.lines().last().unwrap_or_default();
         assert!(last.contains("within 3 s"), "{}: {said}", ferry.what);
         if n > sides.links() {
-            let why = sides.channel(n);
-            assert!(last.contains(why), "{}: {said}", ferry.what);
+            let why = sides.channel(way, n);
+            assert!(last.contains(&why), "{}: {said}", ferry.what);
         }
-        assert_eq!(ferry.end_stuck(), [""; 0], "{}: {said}", ferry.what);
     });
 }
 

@@ -116,6 +116,13 @@ impl Ssh {
         &self.host
     }
 
+    /// The path of the master's socket, as `ssh` names it, which two names
+    /// of a host may share; none where it cannot be read. It is asked of
+    /// `ssh`, which ends as `scope` does.
+    pub fn control_path(&self, scope: &Scope) -> Result<Option<String>> {
+        control_path(&self.host, &self.options, scope)
+    }
+
     /// A command that runs `script` with `sh` on the host. `FERRY_SSH`, if
     /// set, names the program to run instead of `ssh`, with options of its
     /// own, as rsync's `RSYNC_RSH` does; it is given `ssh`'s arguments after

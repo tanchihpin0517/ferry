@@ -209,6 +209,8 @@ K 條 stream 各做一次，編號 0 到 K−1，K = min(8, max(1, ⌈RTT ÷ 15 
 
 給 SSH 既不轉發到 socket、也不轉發到 port 的 host 用，由使用者以 `--remote-join` 指定。連結、control connection 與 stream 的 channel，都經過 host 的 shell，執行 `ferry server --join <socket>`：加入的行程先在標準輸出寫開頭標記，再把自己的標準輸入與輸出交給 socket（[交接](#交接)）。之後同上，只是沒有 `01`。shell 印的東西在開頭標記之前，讀的一方跳過；shell 留下的程式在它之後才寫進來的，只會寫進協定裡，傳輸失敗。
 
+這樣的 channel 每條都是一個 session，`sshd` 只放行一定的數量，所以 stream 最多四條，兩邊都是 host 時最多兩條；見 [Connection](architecture.zh-TW.md#connection)。一邊的 server 在 host、另一邊在本機時，每條 stream 的 channel 在兩個 server 收到 `Proceed` 之前就啟動：client 讀到它的開頭標記為止，`Proceed` 再說有幾條成功。之後 client 在每條上寫標頭，並把本機 server 的那一端交給它，裡面已寫好標頭和 client 自己的開頭標記。
+
 ## 連線怎麼攜帶 pipe
 
 這一節只關於連結、control connection 與 stream，ready 之後的部分。

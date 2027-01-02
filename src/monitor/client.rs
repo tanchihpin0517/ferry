@@ -48,6 +48,7 @@ enum Event {
     HeardAll(Key),
     Lose(Key, Lost),
     Through(Key),
+    Carries(Key),
     Joined(Key),
     Started(Key),
     NotStarted(Key),
@@ -334,6 +335,12 @@ impl Node {
         self.send(Event::Through(self.key));
     }
 
+    /// The channel got through, and carries a stream from now on; see
+    /// [`Core::carries`](super::Core::carries).
+    pub fn carries(&self) {
+        self.send(Event::Carries(self.key));
+    }
+
     /// The worker said its streams are there.
     pub fn joined(&self) {
         self.send(Event::Joined(self.key));
@@ -565,6 +572,11 @@ impl Driver {
             Event::Through(key) => {
                 if let Some(id) = scope(self, key) {
                     self.core.through(id);
+                }
+            }
+            Event::Carries(key) => {
+                if let Some(id) = scope(self, key) {
+                    self.core.carries(id, now);
                 }
             }
             Event::Joined(key) => {
@@ -909,9 +921,15 @@ pub fn describe(cause: &Cause, names: &HashMap<ScopeId, String>, timing: Timing)
             channel,
             worker,
             late,
+            session,
         } => {
             let (channel, worker) = (name(channel), name(worker));
             match late {
+                None if *session => format!(
+                    "{channel} to {worker} ended before the stream was there, as where \
+                     {}",
+                    crate::transport::NO_MORE_SESSIONS
+                ),
                 None => format!("{channel} to {worker} ended before the stream was there"),
                 Some(silence) => format!(
                     "{channel} to {worker} did not open within {} s",

@@ -1414,7 +1414,10 @@ fn what_goes_through_the_master_never_logs_in_by_itself() {
     }
     for (name, config) in [
         ("plain", "Host host\n  HostName 192.0.2.1\n"),
-        ("jump", "Host host\n  HostName 192.0.2.1\n  ProxyJump me@jump:33\n"),
+        (
+            "jump",
+            "Host host\n  HostName 192.0.2.1\n  ProxyJump me@jump:33\n",
+        ),
         (
             "yours",
             "Host host\n  HostName 192.0.2.1\n  ProxyJump jump\n  ControlMaster yes\n  \
@@ -1553,6 +1556,110 @@ fn transfers_through_a_host_over_several_streams() {
                 "{to} {name}"
             );
         }
+    }
+}
+
+/// A fake `ssh` whose host lets a connection have `most` sessions at once,
+/// as `sshd`'s `MaxSessions` does, and refuses one more as `ssh` says so.
+fn refusing_ssh(temp: &Path, most: usize) -> PathBuf {
+    script_ssh(
+        temp,
+        "refusing-ssh",
+        &format!(
+            "kind=session\n\
+             for a in \"$@\"; do case \"$a\" in -O|-G|-N) kind=other ;; --) break ;; esac; done\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift 2\n\
+             if [ $kind = other ]; then exit 0; fi\n\
+             n=1\n\
+             until mkdir '{temp}/session.'$n 2>/dev/null; do\n\
+             n=$((n + 1))\n\
+             if [ $n -gt {most} ]; then echo 'Session open refused by peer' >&2; exit 255; fi\n\
+             done\n\
+             sh -c \"$1\"\n\
+             status=$?\n\
+             rmdir '{temp}/session.'$n\n\
+             exit $status\n",
+            temp = temp.display(),
+        ),
+    )
+}
+
+/// Streams that join a server through the shell on a host are sessions, and
+/// `sshd` may let through fewer than asked for: the transfer goes on with
+/// those it did, both ways; with none, or too few for the rest, it fails,
+/// saying so, and waits for nothing, as it does where both servers are on
+/// the host and it refuses any.
+#[test]
+fn a_host_that_refuses_sessions_gets_fewer_streams() {
+    let temp = tempfile::tempdir().unwrap();
+    tree(&temp.path().join("source"));
+    fs::write(
+        temp.path().join("source/large"),
+        vec![7u8; 9 * 2 * 1024 * 1024 + 99],
+    )
+    .unwrap();
+    fs::create_dir(temp.path().join("home")).unwrap();
+    let local = |path: &str| temp.path().join(path).display().to_string();
+    // The first session, the link and each server take three, or four.
+    for (most, streams, way) in [
+        (5, 2, "push"),
+        (5, 2, "pull"),
+        (4, 1, "push"),
+        (3, 0, "push"),
+        (2, 0, "push"),
+        (2, 0, "pull"),
+        (1, 0, "push"),
+        (8, 2, "within"),
+        (7, 0, "within"),
+        (5, 0, "within"),
+        (3, 0, "within"),
+    ] {
+        let to = format!("to-{most}-{way}");
+        let on_host = |path: String| format!("host:{path}");
+        let (from, into) = match way {
+            "push" => (local("source/"), on_host(local(&to))),
+            "pull" => (on_host(local("source/")), local(&to)),
+            _ => (on_host(local("source/")), on_host(local(&to))),
+        };
+        let asked = if way == "within" { 2 } else { 8 };
+        // Of its own, as an `ssh` killed leaves its session counted.
+        let counted = temp.path().join(format!("sessions-{to}"));
+        fs::create_dir(&counted).unwrap();
+        let mut ferry = Command::new(env!("CARGO_BIN_EXE_ferry"))
+            .args(["copy", "--remote-join", "--remote-ferry"])
+            .args([env!("CARGO_BIN_EXE_ferry"), &from, &into])
+            .env("FERRY_SSH", refusing_ssh(&counted, most))
+            .env("FERRY_HOME", temp.path().join("home"))
+            .env("FERRY_TEST_STREAMS", asked.to_string())
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // One that waits for a stream that never comes waits without end.
+        let waited = std::time::Instant::now();
+        while ferry.try_wait().unwrap().is_none() {
+            if waited.elapsed() > std::time::Duration::from_secs(20) {
+                ferry.kill().unwrap();
+                panic!("{to}: still waiting");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = ferry.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if streams == 0 {
+            assert_eq!(output.status.code(), Some(1), "{to}: {stderr}");
+            assert!(stderr.contains("MaxSessions"), "{to}: {stderr}");
+            continue;
+        }
+        assert!(output.status.success(), "{to}: {stderr}");
+        let fewer = format!("only {streams} of the streams' {asked} sessions started");
+        assert_eq!(stderr.contains(&fewer), streams < asked, "{to}: {stderr}");
+        assert!(
+            fs::read(temp.path().join(&to).join("large")).unwrap()
+                == fs::read(temp.path().join("source/large")).unwrap(),
+            "{to}"
+        );
     }
 }
 
