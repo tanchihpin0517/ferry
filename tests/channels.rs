@@ -104,6 +104,10 @@ fn program(path: &Path, text: &str) {
 /// open: with `FAKE_HOW=fail`, `ssh` says so, and ends, as it does where
 /// `sshd` refuses one; with `stick`, it waits for ever, as one that logs in
 /// again and asks for a password would.
+///
+/// The shell itself makes `channel.N`, which fails where it is there: of two
+/// at once, `mkdir` tells both that they made it, where it is uutils', up to
+/// 0.8, as on Ubuntu 26.04.
 fn fake_ssh(temp: &Path) -> PathBuf {
     let path = temp.join("fake-ssh");
     // `--join`, as the script of a joining process is written: see
@@ -119,7 +123,7 @@ fn fake_ssh(temp: &Path) -> PathBuf {
              shift\ndone\nshift 2\n\
              if [ \"$kind\" = session ]; then case \"$1\" in *'{join}'*) kind=channel ;; esac; fi\n\
              if [ \"$kind\" = channel ]; then\n\
-             n=1\nwhile ! mkdir \"{temp}/channel.$n\" 2>/dev/null; do n=$((n + 1)); done\n\
+             n=1\nuntil (set -C; : > \"{temp}/channel.$n\") 2>/dev/null; do n=$((n + 1)); done\n\
              bad=\ncase \"$FAKE_BAD\" in *\" $n \"*) bad=1 ;; esac\n\
              if [ -e \"{temp}/bad\" ]; then bad=1; fi\n\
              if [ -n \"$bad\" ]; then\n\
