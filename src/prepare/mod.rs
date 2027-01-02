@@ -98,7 +98,7 @@ pub fn ready<'a>(request: Request<'a>, under: &Node) -> Result<Ready<'a>> {
     let mut places = Places::open(&[&source, &destination], under)?;
     // Each host is probed, once, which says what each root there is: `sync`
     // is between directories, and `copy` puts a file into a directory.
-    let kinds = probe::roots(&mut places, &[&source, &destination])?;
+    let kinds = probe::roots(&mut places, &[&source, &destination], remote.remote_ferry)?;
     // The home directory on a host, written `host:~`, is its path there from
     // now on, a path like any other.
     let source = at_home(source, &places)?;
@@ -267,7 +267,7 @@ pub fn ready_host(place: &mut Place, remote: &RemoteOptions) -> Result<()> {
     if matches!(*place.transport, crate::transport::Transport::Local(_)) {
         return Ok(());
     }
-    probe::probe(place, &[])?;
+    probe::probe(place, &[], probe::Becomes::Nothing)?;
     let program = match install::needed(place, remote)? {
         install::Needed::There(program) => program,
         install::Needed::Install(planned) => {

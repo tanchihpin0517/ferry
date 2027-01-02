@@ -1023,7 +1023,10 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   itself, waiting only for an upload. It saves a few round trips, about
   40 ms each to nano4, against a session's 1 to 2 seconds there; an upload
   still needs the heartbeat both ways; and without `--yes` it changes when
-  the user is asked. A faster start can be had apart from health.
+  the user is asked. A faster start can be had apart from health. Of this,
+  only the last step is done since 2027-01-02, where nothing is asked or
+  installed: the only host of a transfer that has this build becomes the
+  monitor without waiting for the client.
 - **A lifeline other than standard error.** Another descriptor, as 3, is
   closed by `sudo`'s `closefrom`, whose `-C` works only where sudoers sets
   `closefrom_override`. Linux's `PR_SET_PDEATHSIG` is cleared as `sudo`, a

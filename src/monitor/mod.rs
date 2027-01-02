@@ -615,16 +615,21 @@ impl Core {
     /// the worker it is under, which is yet to say that it has it: until
     /// then, one that ends fails the transfer, as [`Role::Stream`] does.
     /// Before, as a [`Role::Channel`], it is the client's to do without.
+    /// One that ended meanwhile fails the transfer now.
     pub fn carries(&mut self, process: ScopeId, now: Instant) {
-        if let What::Process {
+        let What::Process {
             role,
             opened,
-            exited: false,
+            exited,
             ..
         } = &mut self.scopes[process.0].what
-        {
-            *role = Role::Stream { session: true };
-            *opened = now;
+        else {
+            return;
+        };
+        *role = Role::Stream { session: true };
+        *opened = now;
+        if *exited && let Some(worker) = self.scopes[process.0].parent {
+            self.unjoined(process, worker, None, now);
         }
     }
 

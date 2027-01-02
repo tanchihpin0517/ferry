@@ -197,8 +197,7 @@ fn start_joining(halves: Vec<(Half, Node)>, place: &str) -> Result<Started> {
         match skipped {
             Ok(skipped) if skipped.found => {
                 super::say_skipped(place, &skipped.before);
-                node.carries();
-                channels.push(Channel { end, own, process });
+                channels.push((Channel { end, own, process }, node));
             }
             skipped => {
                 late |= skipped.is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
@@ -226,7 +225,15 @@ fn start_joining(halves: Vec<(Half, Node)>, place: &str) -> Result<Started> {
              {NO_MORE_SESSIONS}; the transfer goes on with {started}"
         ));
     }
-    Ok(Started { channels })
+    // From now on, as those that never started may have taken the silence,
+    // within which the server is to have the rest.
+    let channels = channels.into_iter().map(|(channel, node)| {
+        node.carries();
+        channel
+    });
+    Ok(Started {
+        channels: channels.collect(),
+    })
 }
 
 /// What the client's monitor calls a channel that is a session.

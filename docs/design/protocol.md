@@ -171,7 +171,12 @@ See [Connections](architecture.md#connections) for its options.
     then `done`. The client compares the build here, and refuses another.
 - **Client to host: a command a line.** The script reads a line and runs
   it: the install's script, and last
-  `ferry_become <ferry> monitor --tag <tag>`. With nothing else to send,
+  `ferry_become <ferry> monitor --tag <tag>`. Where it is the only host of
+  the transfer, and has this build, or `--remote-ferry` names its program,
+  the script does that last by itself, right after the probe, which saves a
+  round trip: the client asks nothing and waits for nothing between the
+  two, so it follows the monitor well within its 30 seconds. Of two hosts,
+  one may wait for an install on the other. With nothing else to send,
   the client sends a `:` every 5 seconds; the host's watchdog ends the
   session once it has heard nothing from the client for 30 seconds, a file
   being uploaded growing counting as word from it. What it counts is in a
@@ -209,7 +214,11 @@ See [Connections](architecture.md#connections) for its options.
 4. Both ends ready: one control pipe, both ways.
 
 The client also times the round trip on it, by `Ping` and `Pong`, which
-says how many streams the transfer has.
+says how many streams the transfer has: once, the least of three, as soon as
+both ends are ready, while the servers start. So no one waits for it alone,
+and a watch's later rounds do not time it again. What else goes over the
+link meanwhile is small, and does not make it longer: from 0.2 to 14 ms it
+came out the same as alone (2027-01-02, simulated).
 
 ### Sudo's check
 

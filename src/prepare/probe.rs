@@ -91,12 +91,56 @@ pub enum RootKind {
 /// The kind of the lines the probe says what it found in.
 const LINE: &str = "probe";
 
+/// What becomes Ferry's monitor as soon as the probe is done, without the
+/// client's word, which would take a round trip more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Becomes<'a> {
+    /// Nothing: the session waits for the client's commands.
+    Nothing,
+    /// The build asked about, where it is installed.
+    Installed,
+    /// The program at this path there, as `--remote-ferry` names it.
+    Program(&'a str),
+}
+
+impl Becomes<'_> {
+    /// Whether the session becomes the monitor, as the probe found the
+    /// build `installed` or not.
+    fn now(self, installed: bool) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Installed => installed,
+            Self::Program(_) => true,
+        }
+    }
+
+    /// The shell that does it, after the probe's last line.
+    fn shell(self) -> String {
+        match self {
+            Self::Nothing => String::new(),
+            Self::Installed => "if [ -n \"$installed\" ]; then ferry_become \
+                 \"$dir/bin/$build/ferry\" monitor --tag \"$tag\"; fi\n"
+                .to_owned(),
+            Self::Program(program) => format!(
+                "ferry_become {} monitor --tag \"$tag\"\n",
+                crate::remote::shell::quote(program)
+            ),
+        }
+    }
+}
+
 /// The first session's script: the probe, which also says what the root at
-/// each of `roots` is, its lines marked with `tag`, then each command the
-/// client sends, a line each, until the client sends no more. `dir_name` and
-/// `build` must be plain words, which Ferry's directory names and build
-/// identities are.
-pub fn script(dir_name: &str, build: &str, roots: &[Vec<u8>], tag: &str) -> String {
+/// each of `roots` is, its lines marked with `tag`, then becomes Ferry's
+/// monitor, as `becomes` says, or runs each command the client sends, a line
+/// each, until the client sends no more. `dir_name` and `build` must be plain
+/// words, which Ferry's directory names and build identities are.
+pub fn script(
+    dir_name: &str,
+    build: &str,
+    roots: &[Vec<u8>],
+    tag: &str,
+    becomes: Becomes,
+) -> String {
     for word in [dir_name, build] {
         assert!(
             word.bytes()
@@ -125,7 +169,9 @@ say {LINE} "arch=$(uname -m)"
 say {LINE} "host_dir=$dir"
 say {LINE} "home=$HOME"
 build={build}
+installed=
 if [ -x "$dir/bin/$build/ferry" ]; then
+    installed=yes
     say {LINE} installed=yes
     {{
 {keep_recent}    }} >/dev/null 2>&1
@@ -155,8 +201,10 @@ if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; th
              elif [ -e \"$q\" ] || [ -h \"$q\" ]; then say {LINE} root=other; else say {LINE} root=missing; fi\n",
         ));
     }
+    script.push_str("finish\n");
+    script.push_str(&becomes.shell());
     script.push_str(
-        "finish\nwhile IFS= read -r line; do \
+        "while IFS= read -r line; do \
          if [ -n \"$ferry_activity\" ]; then printf . >> \"$ferry_activity\"; fi; \
          eval \"$line\"; done\nferry_end\n",
     );
@@ -206,7 +254,8 @@ pub fn parse(output: &str) -> Result<Probe> {
 
 /// Opens the first session on the host `transport` reaches, and probes it,
 /// asking what each of `roots` is; returns what it found, and the session,
-/// waiting for the client's commands. Only the probe's own lines are read,
+/// waiting for the client's commands, or the monitor already, as `becomes`
+/// says. Only the probe's own lines are read,
 /// never what the host's shell printed around them, as a startup file might
 /// print `arch=…`.
 pub fn run(
@@ -214,16 +263,21 @@ pub fn run(
     dir_name: &str,
     build: &str,
     roots: &[Vec<u8>],
+    becomes: Becomes,
 ) -> Result<(Probe, FirstSession)> {
     let place = transport.place();
     let tag = start::new_tag()?;
-    let mut session = transport.first_session(&script(dir_name, build, roots, &tag), &tag)?;
+    let script = script(dir_name, build, roots, &tag, becomes);
+    let mut session = transport.first_session(&script, &tag)?;
     let lines = session
         .read_part()
         .with_context(|| format!("probe {place}"))?;
     let probe = parse(&said(&lines)).with_context(|| format!("probe {place}"))?;
     if probe.roots.len() != roots.len() {
         bail!("probe {place}: it did not say what every root is");
+    }
+    if becomes.now(probe.installed) {
+        session.becomes_monitor();
     }
     Ok((probe, session))
 }
@@ -238,8 +292,13 @@ fn said(lines: &[start::Line]) -> String {
 }
 
 /// Probes `place`, if it is a host, keeping what it found, and says what
-/// each of `locations`' roots there is.
-pub fn probe(place: &mut Place, locations: &[&Location]) -> Result<Vec<RootKind>> {
+/// each of `locations`' roots there is; then it becomes the monitor as
+/// `becomes` says.
+pub fn probe(
+    place: &mut Place,
+    locations: &[&Location],
+    becomes: Becomes,
+) -> Result<Vec<RootKind>> {
     if matches!(*place.transport, Transport::Local(_)) {
         return Ok(locations
             .iter()
@@ -260,6 +319,7 @@ pub fn probe(place: &mut Place, locations: &[&Location]) -> Result<Vec<RootKind>
             crate::home::dir_name(),
             &crate::build_info::identity(),
             &roots,
+            becomes,
         )?
     };
     let kinds = probe.roots.clone();
@@ -269,8 +329,25 @@ pub fn probe(place: &mut Place, locations: &[&Location]) -> Result<Vec<RootKind>
 }
 
 /// Probes every place once, and says what the root of each of `locations`,
-/// a side each, is.
-pub fn roots(places: &mut Places, locations: &[&Location]) -> Result<Vec<RootKind>> {
+/// a side each, is. The only host a transfer has becomes Ferry's monitor
+/// there at once, if it has this build, or `remote_ferry` names one: the
+/// client follows it within its silence, as it waits for nothing in between.
+/// Of two, one may wait meanwhile for the user to agree to an install on the
+/// other, or for that, which may take minutes.
+pub fn roots(
+    places: &mut Places,
+    locations: &[&Location],
+    remote_ferry: Option<&str>,
+) -> Result<Vec<RootKind>> {
+    let hosts = places
+        .iter_mut()
+        .filter(|place| matches!(*place.transport, Transport::Ssh(_)))
+        .count();
+    let becomes = match remote_ferry {
+        _ if hosts > 1 => Becomes::Nothing,
+        Some(program) => Becomes::Program(program),
+        None => Becomes::Installed,
+    };
     let mut kinds = vec![RootKind::Missing; locations.len()];
     for place in places.iter_mut() {
         let here: Vec<usize> = (0..locations.len())
@@ -282,6 +359,7 @@ pub fn roots(places: &mut Places, locations: &[&Location]) -> Result<Vec<RootKin
                 .iter()
                 .map(|&index| locations[index])
                 .collect::<Vec<_>>(),
+            becomes,
         )?;
         for (index, kind) in here.into_iter().zip(found) {
             kinds[index] = kind;
@@ -339,7 +417,13 @@ mod tests {
             .arg("-c")
             .arg(format!(
                 "{before}\n{}\necho os=bogus",
-                crate::remote::shell::sh_command(&script(".ferry-test", "dev-0", roots, tag))
+                crate::remote::shell::sh_command(&script(
+                    ".ferry-test",
+                    "dev-0",
+                    roots,
+                    tag,
+                    Becomes::Installed
+                ))
             ))
             .env("HOME", home)
             .env_remove("FERRY_HOME")

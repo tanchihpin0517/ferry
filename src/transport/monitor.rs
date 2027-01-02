@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -49,6 +49,8 @@ pub struct Monitor {
     next: AtomicU32,
     /// The level the link to it is compressed at, if it is.
     compress: Option<i32>,
+    /// The round trip to it, once it is timed.
+    round_trip: Arc<OnceLock<Option<Duration>>>,
 }
 
 /// What the monitor said of what it started, and whether it is gone.
@@ -162,49 +164,19 @@ impl Monitor {
             said: Arc::new(Said::default()),
             next: AtomicU32::new(0),
             compress,
+            round_trip: Arc::new(OnceLock::new()),
         });
         monitor.follow()?;
         Ok(monitor)
     }
 
-    /// The round trip to the host's monitor, over the link, its heartbeat's
-    /// way: the least of three, each answered at once; none once the link
-    /// is gone. What waits for the answer waits as the link lives, as the
+    /// The round trip to the host's monitor, over the link, timed once, as
+    /// it is followed, while the servers start, so that no one waits for it
+    /// alone, and a watch's later rounds not at all; none once the link is
+    /// gone. What waits for the answer waits as the link lives, as the
     /// heartbeat says.
     pub fn round_trip(&self) -> Option<Duration> {
-        let writing = Arc::clone(
-            &self
-                .following
-                .lock()
-                .expect("not poisoned")
-                .as_ref()?
-                .writing,
-        );
-        let mut least: Option<Duration> = None;
-        for _ in 0..3 {
-            let id = self.next.fetch_add(1, Ordering::Relaxed);
-            let sent = Instant::now();
-            {
-                let mut out = writing.lock().expect("not poisoned");
-                let out = out.as_mut()?;
-                protocol::send(out, &Message::Ping { id })
-                    .and_then(|()| Ok(out.flush()?))
-                    .ok()?;
-            }
-            let mut state = self.said.state.lock().expect("not poisoned");
-            let came = loop {
-                if let Some(came) = state.pongs.remove(&id) {
-                    break came;
-                }
-                if state.gone {
-                    return None;
-                }
-                state = self.said.changed.wait(state).expect("not poisoned");
-            };
-            let round_trip = came.saturating_duration_since(sent);
-            least = Some(least.map_or(round_trip, |least| least.min(round_trip)));
-        }
-        least
+        *self.round_trip.wait()
     }
 
     /// Opens the connection the monitor is followed by, the first way that
@@ -368,6 +340,13 @@ impl Monitor {
             drop(state);
             said.changed.notify_all();
         });
+        {
+            let (writing, said) = (Arc::clone(&writing), Arc::clone(&self.said));
+            let round_trip = Arc::clone(&self.round_trip);
+            crate::threads::spawn("round-trip", move || {
+                let _ = round_trip.set(time(&writing, &said));
+            });
+        }
         *self.following.lock().expect("not poisoned") = Some(Following { writing, carrier });
         Ok(())
     }
@@ -517,6 +496,41 @@ fn beat(timing: Timing, writing: &Arc<Mutex<Option<PipeWriter>>>, scope: super::
         }
     });
 }
+
+/// Times the round trip on the link that `writing` writes, its answers
+/// noted in `said`: the least of [`PINGS`], each answered at once, as what
+/// else the client and the host do meanwhile may hold one up, and none
+/// makes one shorter; none once the link is gone.
+fn time(writing: &Mutex<Option<PipeWriter>>, said: &Said) -> Option<Duration> {
+    let mut least: Option<Duration> = None;
+    for id in 0..PINGS {
+        let sent = Instant::now();
+        {
+            let mut out = writing.lock().expect("not poisoned");
+            let out = out.as_mut()?;
+            crate::inject::beat("client pinged");
+            protocol::send(out, &Message::Ping { id })
+                .and_then(|()| Ok(out.flush()?))
+                .ok()?;
+        }
+        let mut state = said.state.lock().expect("not poisoned");
+        let came = loop {
+            if let Some(came) = state.pongs.remove(&id) {
+                break came;
+            }
+            if state.gone {
+                return None;
+            }
+            state = said.changed.wait(state).expect("not poisoned");
+        };
+        let round_trip = came.saturating_duration_since(sent);
+        least = Some(least.map_or(round_trip, |least| least.min(round_trip)));
+    }
+    least
+}
+
+/// How many times the round trip to a host is timed.
+const PINGS: u32 = 3;
 
 /// What came of something the monitor ran to its end.
 pub enum Ran {

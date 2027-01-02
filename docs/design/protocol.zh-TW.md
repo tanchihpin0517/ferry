@@ -111,7 +111,7 @@
   - `install`：安裝的結果。
   - `alive`：成為 monitor 之前，每 5 秒一行，不算進任何一段。
   - `monitor`：monitor 說出 `build=`、`socket=`、`port=`、`secret=`，以 `done` 結束。client 在這裡比對 build，不同就拒絕。
-- **client → host：一行一個指令。** script 讀一行執行一行：安裝的 script，最後是 `ferry_become <ferry> monitor --tag <tag>`。沒有別的要送時，client 每 5 秒送一個 `:`；host 的 watchdog 30 秒沒聽到 client，就結束這個 session，上傳中的檔案變大也算聽到 client。它計數用的檔案放在 session 自己建立的目錄裡，權限 0700，在 `$TMPDIR`、`/tmp`、家目錄中第一個建得起來的地方：別的使用者先在那個名稱放了什麼，都不會寫進去。都建不起來時，monitor 出現之前就沒有 watchdog。
+- **client → host：一行一個指令。** script 讀一行執行一行：安裝的 script，最後是 `ferry_become <ferry> monitor --tag <tag>`。傳輸只有這一個 host，而且它已有這個 build，或 `--remote-ferry` 指定了那裡的程式時，script 在探測之後自己做這最後一步，省一個往返：這兩步之間 client 不問什麼、也不等什麼，所以一定在 monitor 的 30 秒內跟上它；有兩個 host 時，一個可能要等另一個安裝。沒有別的要送時，client 每 5 秒送一個 `:`；host 的 watchdog 30 秒沒聽到 client，就結束這個 session，上傳中的檔案變大也算聽到 client。它計數用的檔案放在 session 自己建立的目錄裡，權限 0700，在 `$TMPDIR`、`/tmp`、家目錄中第一個建得起來的地方：別的使用者先在那個名稱放了什麼，都不會寫進去。都建不起來時，monitor 出現之前就沒有 watchdog。
 - **上傳。** host 下載不了 release，或驗不了 SHA-256 時，client 送出上傳的 script，接著原樣送出 binary，開發版則是原始碼的 tar，由 host 的 `cat` 讀到結尾。驗過才裝：binary 照 SHA-256，host 沒有工具時照大小；開發版建好之後，要能執行，並說出自己是那個 build。上傳是這個 session 讀的最後一樣東西：script 讀完，就成為 monitor。
 - **標準錯誤**直接接到 client 的終端機，monitor 的、以及它轉來的 server 的也是。
 - **結束。** 成為 monitor 之後不再傳東西，client 一直握著；client 放手，monitor 讀到輸入的結尾，就當 client 走了。它在連結關掉之後才結束。
@@ -126,7 +126,7 @@
 3. client → monitor：`Follow { compress }`。它說明這條連線是連結：monitor 讀到它之前，還不知道自己會不會一直握著這條連線。
 4. 兩端 ready：一條 control pipe，雙向。
 
-client 也在它上面以 `Ping` 與 `Pong` 量往返時間，決定傳輸要幾條 stream。
+client 也在它上面以 `Ping` 與 `Pong` 量往返時間，決定傳輸要幾條 stream：兩端一 ready 就量，取三次裡最短的，只量一次，和 server 的啟動同時進行，所以沒有誰單獨等它，watch 後面的每一輪也不再量。那時連結上的其他東西都很小，不會把它墊高：0.2 到 14 ms，量到的和單獨量一樣（2027-01-02，模擬的網路）。
 
 ### sudo 的檢查
 

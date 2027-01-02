@@ -959,7 +959,13 @@ fn a_channel_not_through_is_killed_as_the_transfer_stops() {
 /// once it carries the stream, until the server says it has it.
 #[test]
 fn a_channel_that_carries_a_stream_is_the_streams_from_then_on() {
-    for (carries, has) in [(false, false), (true, false), (true, true)] {
+    for (carries, has, before) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        // It ended as others were waited for still.
+        (true, false, true),
+    ] {
         let (mut core, remote, stream, _, start) = joining();
         core.through(stream);
         let channel = core.open(
@@ -970,6 +976,10 @@ fn a_channel_that_carries_a_stream_is_the_streams_from_then_on() {
             },
             start,
         );
+        if before {
+            core.exited(channel, start);
+            assert!(core.ending(ROOT).is_none());
+        }
         if carries {
             core.carries(channel, start);
         }

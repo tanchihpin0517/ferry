@@ -1767,6 +1767,64 @@ fn a_host_runs_one_session() {
     );
 }
 
+/// The only host of a transfer becomes Ferry's monitor as its probe ends,
+/// without the client's word, which takes a round trip; of two, each waits
+/// for it, as the other may need an install, which may be asked about.
+#[test]
+fn the_only_host_becomes_the_monitor_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("home")).unwrap();
+    tree(&temp.path().join("source"));
+    let told = temp.path().join("told");
+    let own = temp.path().join("own");
+    fs::create_dir(&own).unwrap();
+    // What the client sends each session is noted on its way.
+    let ssh = forwarding_ssh(
+        temp.path(),
+        &format!(
+            "mkfifo '{0}/in.'$$; exec 3<&0; tee -a '{1}' <&3 > '{0}/in.'$$ &\n\
+             exec < '{0}/in.'$$ 3<&-",
+            temp.path().display(),
+            told.display()
+        ),
+    );
+    let source = temp.path().join("source");
+    let pushed = format!("host:{}", temp.path().join("pushed").display());
+    let across = format!("other:{}", temp.path().join("across").display());
+    for (from, to, words) in [
+        (format!("{}/", source.display()), pushed, 0),
+        (format!("host:{}/", source.display()), across, 2),
+    ] {
+        let _ = fs::remove_file(&told);
+        let (output, _) = copy_through(
+            temp.path(),
+            &ssh,
+            &from,
+            &to,
+            &[("TMPDIR", own.to_str().unwrap())],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let told = fs::read_to_string(&told).unwrap();
+        assert_eq!(
+            told.matches("ferry_become").count(),
+            words,
+            "{from} to {to}: {told}"
+        );
+        // Nor is what the session kept for itself left, once it is the
+        // monitor.
+        let left: Vec<_> = fs::read_dir(&own)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with("ferry-session"))
+            .collect();
+        assert!(left.is_empty(), "{from} to {to}: {left:?}");
+    }
+}
+
 /// What a host's startup files print, and what they leave running prints
 /// later, comes amid the first session's lines, and is no line of Ferry's:
 /// the transfer goes as it would.
