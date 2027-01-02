@@ -1634,6 +1634,8 @@ fn a_master_of_ferrys_takes_the_fast_cipher_first_unless_told() {
 
 /// A fake `ssh` whose host lets a connection have `most` sessions at once,
 /// as `sshd`'s `MaxSessions` does, and refuses one more as `ssh` says so.
+/// The shell itself takes one, as `tests/channels.rs`'s numbers a channel:
+/// not every `mkdir` tells two that take the same at once apart.
 fn refusing_ssh(temp: &Path, most: usize) -> PathBuf {
     script_ssh(
         temp,
@@ -1645,13 +1647,13 @@ fn refusing_ssh(temp: &Path, most: usize) -> PathBuf {
              shift 2\n\
              if [ $kind = other ]; then exit 0; fi\n\
              n=1\n\
-             until mkdir '{temp}/session.'$n 2>/dev/null; do\n\
+             until (set -C; : > '{temp}/session.'$n) 2>/dev/null; do\n\
              n=$((n + 1))\n\
              if [ $n -gt {most} ]; then echo 'Session open refused by peer' >&2; exit 255; fi\n\
              done\n\
              sh -c \"$1\"\n\
              status=$?\n\
-             rmdir '{temp}/session.'$n\n\
+             rm '{temp}/session.'$n\n\
              exit $status\n",
             temp = temp.display(),
         ),

@@ -1305,8 +1305,11 @@ fn what_cannot_be_looked_at_is_not_deleted() {
         /// What of the destination goes, of `old` or `new`, and stays.
         gone: &'static [&'static str],
         stays: &'static [&'static str],
+        /// What is said, before the error.
         said: &'static str,
     }
+    // As the C library words it: musl's does otherwise than glibc's.
+    let error = std::io::Error::from_raw_os_error(rustix::io::Errno::IO.raw_os_error());
     let cases = [
         Case {
             what: "the rules, in an extra directory",
@@ -1314,7 +1317,7 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             source: &["same"],
             gone: &["old/a/f", "old/b"],
             stays: &["old/a/odd/keep"],
-            said: "cannot delete old/: a/odd in it could not be deleted: Input/output error",
+            said: "cannot delete old/: a/odd in it could not be deleted",
         },
         Case {
             what: "the rules, in a directory in a file's way",
@@ -1322,7 +1325,7 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             source: &["old"],
             gone: &["old/a/f", "old/b"],
             stays: &["old/a/odd/keep"],
-            said: "cannot copy old: a/odd in it could not be deleted: Input/output error",
+            said: "cannot copy old: a/odd in it could not be deleted",
         },
         Case {
             what: "-x, in an extra directory",
@@ -1330,7 +1333,7 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             source: &["same"],
             gone: &["old/a/f", "old/b"],
             stays: &["old/a/odd/keep"],
-            said: "cannot delete old/: a/odd in it could not be deleted: Input/output error",
+            said: "cannot delete old/: a/odd in it could not be deleted",
         },
         Case {
             what: "-x, an extra directory itself",
@@ -1338,7 +1341,7 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             source: &["same"],
             gone: &["old/b"],
             stays: &["odd/keep"],
-            said: "cannot delete odd/: Input/output error",
+            said: "cannot delete odd/",
         },
         Case {
             what: "an extra that may be what the Source could not read",
@@ -1346,7 +1349,7 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             source: &["same", "odd"],
             gone: &[],
             stays: &["odd", "old/b"],
-            said: "cannot delete in .: Input/output error",
+            said: "cannot delete in .",
         },
         Case {
             what: "what the Source could not read, with no extra",
@@ -1354,7 +1357,7 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             source: &["same", "odd"],
             gone: &[],
             stays: &["odd"],
-            said: "cannot read odd: Input/output error",
+            said: "cannot read odd",
         },
     ];
     for case in cases {
@@ -1387,7 +1390,10 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let what = format!("{}, {which}: {stderr}", case.what);
             assert_eq!(output.status.code(), Some(23), "{what}");
-            assert!(stderr.contains(case.said), "{what}");
+            assert!(
+                stderr.contains(&format!("{}: {error}", case.said)),
+                "{what}"
+            );
         }
         let failed = |output: &Output| {
             let stderr = String::from_utf8_lossy(&output.stderr);
