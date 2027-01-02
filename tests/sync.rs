@@ -1348,6 +1348,14 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             stays: &["odd", "old/b"],
             said: "cannot delete in .: Input/output error",
         },
+        Case {
+            what: "what the Source could not read, with no extra",
+            args: &[],
+            source: &["same", "odd"],
+            gone: &[],
+            stays: &["odd"],
+            said: "cannot read odd: Input/output error",
+        },
     ];
     for case in cases {
         let temp = tempfile::tempdir().unwrap();
@@ -1381,6 +1389,14 @@ fn what_cannot_be_looked_at_is_not_deleted() {
             assert_eq!(output.status.code(), Some(23), "{what}");
             assert!(stderr.contains(case.said), "{what}");
         }
+        let failed = |output: &Output| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut lines: Vec<String> = stderr.lines().map(str::to_owned).collect();
+            lines.retain(|line| line.contains("cannot "));
+            lines.sort();
+            lines
+        };
+        assert_eq!(failed(&dry), failed(&real), "{}", case.what);
         let listing = String::from_utf8_lossy(&dry.stdout);
         let listed = |path: &str| {
             listing

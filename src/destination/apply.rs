@@ -825,6 +825,14 @@ pub(super) fn as_deleted(
 ) -> io::Result<AsDeleted> {
     let mut listed = Extras::new(&crate::sorted::Spill::default());
     let (mut kept, mut failures) = (Vec::new(), Vec::new());
+    // A run has nothing to look at then.
+    if extras.is_empty() {
+        return Ok(AsDeleted {
+            listed,
+            kept,
+            failures,
+        });
+    }
     let spared = match Spared::of(directory, unreadable, keep) {
         Ok(spared) => spared,
         Err(error) => {
