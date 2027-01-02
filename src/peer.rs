@@ -20,7 +20,7 @@ use crate::handshake;
 use crate::interrupt;
 use crate::mux::{self, Mux};
 use crate::profile;
-use crate::protocol::{self, Control, Guard, Hello, Port, Proceed, Role, Welcome};
+use crate::protocol::{self, Control, Guard, Hello, Port, Proceed, Role, RootIdentity, Welcome};
 use crate::report::{self, Report, Reporter, Shown};
 use crate::source;
 use crate::stop::Reported;
@@ -62,10 +62,7 @@ pub fn serve(build: &str, sudo: bool, port: bool, lifeline: bool) -> Result<()> 
             return Ok(Welcome {
                 socket: Vec::new(),
                 port: None,
-                root: fsys::root_identity(
-                    OsStr::from_bytes(&hello.root),
-                    fsys::names_entry(&hello.root),
-                ),
+                root: root_identity(hello),
             });
         }
         let listening = join::Listening::open(sudo, !port, port)?;
@@ -78,13 +75,7 @@ pub fn serve(build: &str, sudo: bool, port: bool, lifeline: bool) -> Result<()> 
                 number,
                 secret: secret.to_owned(),
             }),
-            root: fsys::root_identity(
-                OsStr::from_bytes(&hello.root),
-                match hello.role {
-                    Role::Source | Role::Watcher => fsys::names_entry(&hello.root),
-                    Role::Destination => hello.placed,
-                },
-            ),
+            root: root_identity(hello),
         };
         joining = Some(listening);
         Ok(welcome)
@@ -264,6 +255,19 @@ pub fn serve(build: &str, sudo: bool, port: bool, lifeline: bool) -> Result<()> 
     let _ = to_client.finish();
     drop(to_client);
     served
+}
+
+/// What the server's root is, as the client's `hello` names it.
+fn root_identity(hello: &Hello) -> RootIdentity {
+    let as_entry = match hello.role {
+        Role::Source | Role::Watcher => fsys::names_entry(&hello.root),
+        Role::Destination => hello.placed,
+    };
+    let mut root = fsys::root_identity(OsStr::from_bytes(&hello.root), as_entry, hello.apart);
+    if crate::inject::on_another_kernel(hello.role) {
+        root.kernel = "another".to_owned();
+    }
+    root
 }
 
 /// What a server whose lifeline cannot be watched says, as where `sudo`

@@ -34,8 +34,9 @@ use rustix::fs::FileType;
 use crate::errors::{self, Met};
 use crate::fsys::{self, Elsewhere, Excluded, Keep, Listed, Meta, Protected};
 use crate::interrupt::{self, LetIn, Reached};
+use crate::nfs;
 use crate::profile::{self, State};
-use crate::protocol::FileKey;
+use crate::protocol::{FileKey, NfsKey};
 use crate::sorted::{self, Sorted, Spill};
 
 /// How many threads delete at once, the calling one included: as many as
@@ -738,7 +739,7 @@ fn enter(
             Some(found) => found,
             None => fsys::stat(parent, name)?,
         };
-        match kept(&found, keep) {
+        match kept(&found, keep, || nfs::key_at(parent, name))? {
             Some(Kept::Protected) => return Err(io::Error::other(Protected)),
             Some(Kept::Elsewhere) => return Ok(Entered::Elsewhere),
             None => {}
@@ -759,7 +760,7 @@ fn enter(
         Err(error) => return Err(error),
     };
     if guards {
-        match kept(&fsys::fstat(&directory)?, keep) {
+        match kept(&fsys::fstat(&directory)?, keep, || nfs::key(&directory))? {
             Some(Kept::Protected) => return Err(io::Error::other(Protected)),
             Some(Kept::Elsewhere) => return Ok(Entered::Elsewhere),
             None => {}
@@ -785,17 +786,22 @@ fn guards(keep: &Keep) -> bool {
 }
 
 /// Whether what `found` is the status of is a directory `keep` keeps for
-/// what it is, and why.
-fn kept(found: &Meta, keep: &Keep) -> Option<Kept> {
-    if found.kind != FileType::Directory {
+/// what it is, and why; `known` gives what NFS knows it by. Fails where that
+/// cannot be told.
+fn kept(
+    found: &Meta,
+    keep: &Keep,
+    known: impl FnOnce() -> io::Result<Option<NfsKey>>,
+) -> io::Result<Option<Kept>> {
+    Ok(if found.kind != FileType::Directory {
         None
-    } else if keep.protect.contains(&found.key()) {
+    } else if nfs::is_any(&keep.protect, found, known)? {
         Some(Kept::Protected)
     } else if keep.is_elsewhere(found) {
         Some(Kept::Elsewhere)
     } else {
         None
-    }
+    })
 }
 
 /// Whether looking at a name failed as there is none such.
@@ -893,24 +899,37 @@ pub fn count(
             }
             Found::Stays
         };
+        // Whether it is kept for what it is, and, if so, why, told.
+        let is_kept = |kept: io::Result<Option<Kept>>| {
+            match kept {
+                Ok(None) => return false,
+                Ok(Some(Kept::Protected)) => removal.fail(path, io::Error::other(Protected)),
+                Ok(Some(Kept::Elsewhere)) => removal.elsewhere(path.to_vec()),
+                Err(error) => removal.fail(path, error),
+            }
+            true
+        };
         if let Some(found) = looked {
             if left_out(found.kind == FileType::Directory) {
                 removal.excluded(path.to_vec());
                 return stays(looked);
             }
-            match kept(&found, keep) {
-                Some(Kept::Protected) => {
-                    removal.fail(path, io::Error::other(Protected));
-                    return stays(looked);
-                }
-                Some(Kept::Elsewhere) => {
-                    removal.elsewhere(path.to_vec());
-                    return stays(looked);
-                }
-                None => {}
+            if is_kept(kept(&found, keep, || nfs::key_at(parent, name))) {
+                return stays(looked);
             }
         }
         match fsys::open_directory(parent, name) {
+            // As opened too, as a run looks at it: it may have been mounted
+            // as it was opened.
+            Ok(directory)
+                if guards
+                    && is_kept(
+                        fsys::fstat(&directory)
+                            .and_then(|found| kept(&found, keep, || nfs::key(&directory))),
+                    ) =>
+            {
+                stays(looked)
+            }
             Ok(_) if depth >= deepest => {
                 removal.fail(b"", too_deep(deepest));
                 stays(looked)
@@ -1331,7 +1350,7 @@ mod tests {
             filter: crate::filter::Filter::new(&[
                 crate::filter::Rule::given(b"kept/", false).unwrap()
             ]),
-            ..Keep::protecting(vec![key])
+            ..Keep::protecting(vec![key.into()])
         };
         let counted = count(at.as_fd(), b"", b"extra", &keep, &|| false, &mut |_, _| {
             Ok(())
@@ -1624,7 +1643,7 @@ mod tests {
         let kept = extra.join("d07/deeper/kept");
         std::fs::create_dir_all(kept.join("inner")).unwrap();
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let protect = vec![fsys::stat_root(kept.as_os_str()).unwrap().key()];
+        let protect = vec![fsys::stat_root(kept.as_os_str()).unwrap().key().into()];
         let root = opened(temp.path());
         let results = trees(
             root.as_fd(),

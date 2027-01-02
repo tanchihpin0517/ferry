@@ -34,9 +34,10 @@ use rustix::io::Errno;
 use crate::fsys::{self, Listed};
 use crate::interrupt::{self, LetIn, Reached};
 use crate::manifest::{self, Entry, FileId, Kind, Place, Timestamp};
+use crate::nfs;
 use crate::owners::Ownership;
 use crate::profile::{self, State};
-use crate::protocol::FileKey;
+use crate::protocol::{Identity, NfsKey};
 use crate::sorted::{self, Keyed, Sorted, Spill};
 
 /// What an entry needs, from the most to the least.
@@ -221,8 +222,8 @@ pub struct Comparing {
     /// Whether to let this process into the directories it owns, to work in
     /// them; not to look, as in a dry run.
     let_in: bool,
-    /// The Source's root, when on the same kernel: never gone into.
-    source_root: Option<FileKey>,
+    /// The Source's root, where it may be here: never gone into.
+    source_root: Option<Identity>,
     /// The root is an entry placed in DESTINATION: what else is there,
     /// such as a symlink, is replaced before it is compared, and in a dry
     /// run, as it is still there, never gone into.
@@ -361,7 +362,7 @@ impl Tree {
     /// owner when it is opened, as rsync does, to work in it; its first
     /// batch says so, for its permissions to be set again. A directory that
     /// is `source_root` is not gone into, nor let into: its batches say so.
-    pub fn new(root: Vec<u8>, delete: bool, let_in: bool, source_root: Option<FileKey>) -> Self {
+    pub fn new(root: Vec<u8>, delete: bool, let_in: bool, source_root: Option<Identity>) -> Self {
         Self {
             comparing: Arc::new(Comparing {
                 root,
@@ -572,14 +573,19 @@ impl Comparing {
         // opened, so that it is not let into either, and as it is opened, as
         // it may have come there since. One that cannot be told not to be it
         // is not gone into.
-        let source_root = self.source_root;
+        let source_root = self.source_root.as_slice();
+        type Known<'a> = &'a dyn Fn() -> io::Result<Option<NfsKey>>;
+        let is_source_root =
+            |stat: io::Result<Meta>, known: Known| nfs::is_any(source_root, &stat?, known);
         let unless_source_root =
-            |stat: &dyn Fn() -> io::Result<Meta>, open: &mut dyn FnMut() -> Opened| {
-                let Some(key) = source_root else {
+            |stat: &dyn Fn() -> io::Result<Meta>,
+             known: Known,
+             open: &mut dyn FnMut() -> Opened| {
+                if source_root.is_empty() {
                     return open();
-                };
-                match stat() {
-                    Ok(stat) if stat.key() == key => return Opened::SourceRoot,
+                }
+                match is_source_root(stat(), known) {
+                    Ok(true) => return Opened::SourceRoot,
                     Err(error) if !is_missing(&error) => {
                         return Opened::Failed(error.kind(), error.to_string());
                     }
@@ -589,9 +595,9 @@ impl Comparing {
                 let Opened::Open(directory) = &opened else {
                     return opened;
                 };
-                match fsys::fstat(&**directory) {
-                    Ok(stat) if stat.key() == key => Opened::SourceRoot,
-                    Ok(_) => opened,
+                match is_source_root(fsys::fstat(&**directory), &|| nfs::key(&**directory)) {
+                    Ok(true) => Opened::SourceRoot,
+                    Ok(false) => opened,
                     Err(error) => Opened::Failed(error.kind(), error.to_string()),
                 }
             };
@@ -602,15 +608,19 @@ impl Comparing {
             if self.placed && !a_directory(fsys::lstat_root(root)) {
                 Opened::Missing
             } else {
-                unless_source_root(&|| fsys::stat_root(root), &mut || match let_in {
-                    true => open(|| {
-                        opening(interrupt::let_in(
-                            || fsys::open_root_to_work_in(root),
-                            |root| Reached::Open(Arc::clone(root)),
-                        ))
-                    }),
-                    false => open(|| fsys::open_root(root).map(Arc::new)),
-                })
+                unless_source_root(
+                    &|| fsys::stat_root(root),
+                    &|| nfs::key_of(root, false),
+                    &mut || match let_in {
+                        true => open(|| {
+                            opening(interrupt::let_in(
+                                || fsys::open_root_to_work_in(root),
+                                |root| Reached::Open(Arc::clone(root)),
+                            ))
+                        }),
+                        false => open(|| fsys::open_root(root).map(Arc::new)),
+                    },
+                )
             }
         } else {
             let name = manifest::parent_and_name(path).map_or(path, |(_, name)| name);
@@ -627,9 +637,10 @@ impl Comparing {
                     {
                         Opened::Missing
                     }
-                    Opened::Open(directory) => {
-                        unless_source_root(&|| fsys::stat(&**directory, name), &mut || match let_in
-                        {
+                    Opened::Open(directory) => unless_source_root(
+                        &|| fsys::stat(&**directory, name),
+                        &|| nfs::key_at(&**directory, name),
+                        &mut || match let_in {
                             true => open(|| {
                                 opening(interrupt::let_in(
                                     || fsys::open_directory_to_work_in(&**directory, name),
@@ -646,8 +657,8 @@ impl Comparing {
                             false => {
                                 open(|| fsys::open_directory(&**directory, name).map(Arc::new))
                             }
-                        })
-                    }
+                        },
+                    ),
                 },
             }
         };
@@ -1122,7 +1133,7 @@ mod tests {
             .unwrap()
             .key();
         let root = destination.as_os_str().as_bytes().to_vec();
-        let mut tree = Tree::new(root, true, true, Some(source_root));
+        let mut tree = Tree::new(root, true, true, Some(source_root.into()));
         let directory = Entry {
             id: 1,
             name: b"source".to_vec(),

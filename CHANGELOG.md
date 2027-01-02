@@ -15,6 +15,20 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 
 ## [Unreleased]
 
+### Fixed
+
+- **`sync` no longer deletes SOURCE through a NAS two hosts share.** Two
+  Linux hosts that mount it over NFS are now checked as one machine is:
+  a DESTINATION that is SOURCE, is inside it, or holds it is refused before
+  anything changes, for `copy` and `sync`, and in a dry run, and a NAS
+  mounted somewhere inside the other root stops the transfer where it is
+  met. Before, `ferry sync a:/nas/project/ b:/nas` deleted `project`. Where
+  both are on NFS and it cannot be told, as on an old kernel, `sync` warns
+  and goes on. Not caught: other network filesystems, macOS, a host that is
+  the NAS itself, and two exports of the same files.
+- **A copy to a DESTINATION not there yet, which a mount puts inside SOURCE,
+  stops before it copies itself,** as one to a DESTINATION already there did.
+
 ## [0.25.0] - 2027-01-02
 
 ### Changed

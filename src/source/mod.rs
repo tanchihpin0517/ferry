@@ -29,7 +29,7 @@ use crate::mux::Mux;
 use crate::names::{self, Database};
 use crate::pool;
 use crate::profile::{self, State};
-use crate::protocol::{self, Answer, Control, FileKey};
+use crate::protocol::{self, Answer, Control, Identity};
 use crate::report::{Count, Gauge, Reporter, Shown, Stage};
 use crate::scan::{self, Batch, Sink};
 use crate::stage::{self, Stages};
@@ -73,7 +73,7 @@ pub struct Options<'a> {
     pub backlog_files: usize,
     /// What the scan must never reach: the Destination's root, when the
     /// client found it on the same kernel. Reaching it stops the transfer.
-    pub avoid: Vec<FileKey>,
+    pub avoid: Vec<Identity>,
     /// Go into no directory on another filesystem than the root's: `-x`.
     pub one_file_system: bool,
     /// What it leaves out.
@@ -994,7 +994,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let stat = fsys::stat_root(temp.path().as_os_str()).unwrap();
         let mut options = options(temp.path().as_os_str());
-        options.avoid = vec![stat.key()];
+        options.avoid = vec![stat.key().into()];
         let written = Shared::default();
         let mut reader = ClosesOnError(written.clone());
         let error = crate::wired::source(&mut reader, &mut written.clone(), &options).unwrap_err();

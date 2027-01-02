@@ -47,7 +47,7 @@ use crate::mux::Mux;
 use crate::owners::Ownership;
 use crate::pool::{self, Profiled};
 use crate::profile;
-use crate::protocol::{self, FileKey};
+use crate::protocol::{self, Identity};
 use crate::report::{Reporter, Shown, ShownPath, Stage};
 use crate::stage::Stages;
 use crate::stop::{Stop, Stopped};
@@ -86,7 +86,7 @@ pub struct Options {
     /// The Source's root, then each directory above it, when the client
     /// found them on the same kernel: none of them is deleted, nor the
     /// Source's root gone into. Reaching one stops the transfer.
-    pub protect: Vec<FileKey>,
+    pub protect: Vec<Identity>,
     /// How many entries of a directory are compared at a time, at most; 0
     /// for [`crate::scan::BATCH`].
     pub batch_entries: usize,

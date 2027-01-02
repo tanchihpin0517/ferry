@@ -312,6 +312,38 @@ fn a_destination_mounted_inside_the_source_is_never_gone_into() {
     assert!(grown.is_empty(), "{grown:?}");
 }
 
+/// As above, with a Destination not there yet: the scan stops at the
+/// directory it is to be made in, rather than copy the Source into itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_destination_to_be_made_in_a_mount_inside_the_source_is_never_gone_into() {
+    if !root() {
+        return;
+    }
+    let trees = trees();
+    let backups = trees.destination.with_file_name("backups");
+    fs::create_dir(&backups).unwrap();
+    fs::write(trees.source.join("file"), "data").unwrap();
+    let inside = trees.source.join("b");
+    fs::create_dir(&inside).unwrap();
+    let mounted = Command::new("mount")
+        .args(["--bind"])
+        .args([&backups, &inside])
+        .status()
+        .unwrap();
+    assert!(mounted.success(), "mount --bind");
+    let _mounted = Mounted(inside);
+    let output = Command::new(env!("CARGO_BIN_EXE_ferry"))
+        .arg("copy")
+        .args([trees.source.join(""), backups.join("new")])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("inside the Source, at b/"), "{stderr}");
+    assert!(!backups.join("new/b/new").exists());
+}
+
 /// A tmpfs mounted at `path`, unmounted however the test ends.
 #[cfg(target_os = "linux")]
 fn tmpfs(path: &Path) -> Mounted {

@@ -325,7 +325,7 @@ packet 是 `[type：1 個位元組][長度：4 個位元組，little-endian][pay
 | 訊息 | 從、到 | 說什麼 |
 |---|---|---|
 | `Hello` | client → server | 交握；見下 |
-| `Welcome { socket, port, root }` | server → client | 接受 `Hello`：stream 要連的 socket，或改用的 port 與它的秘密；以及它的 root 是什麼，即 kernel 的開機識別、root 的正規路徑、在不在、它與上面每個目錄的 device 與 inode，以及它代為操作的使用者的家目錄 |
+| `Welcome { socket, port, root }` | server → client | 接受 `Hello`：stream 要連的 socket，或改用的 port 與它的秘密；以及它的 root 是什麼，即 kernel 的開機識別、root 的正規路徑、在不在、它與上面每個目錄的 device 與 inode，有 `apart` 時還有 NFS 以什麼認得它們，以及它代為操作的使用者的家目錄 |
 | `Refused { reason }` | server → client | 拒絕 `Hello`，然後結束；每個 build 都是第三個 variant，只有原因 |
 | `Proceed { guard, streams }` | client → server | 可以繼續：它絕不能進入或刪除什麼，以及有幾條 stream |
 | `Error { message }` | server → client，作為回覆；peer → peer，在 stream 上 | 送的一方失敗了，停下 |
@@ -348,6 +348,7 @@ packet 是 `[type：1 個位元組][長度：4 個位元組，little-endian][pay
 | `modify_window` | 兩個 mtime 相差多少以內算相同 |
 | `numeric_ids` | 保留 owner 的數字 ID，不依名稱對應 |
 | `delete` | 刪除 Source 沒有的：`ferry sync` |
+| `apart` | 另一個 server 可能在別的 kernel 上執行：也要說 NFS 以什麼認得它的 root |
 | `one_file_system` | 不進入別的檔案系統上的目錄：`-x` |
 | `rules` | 傳輸要排除的東西：每條規則是不是 include，以及它的 pattern，照順序 |
 | `delete_excluded` | `sync` 的 Destination：被規則排除的東西也刪除 |

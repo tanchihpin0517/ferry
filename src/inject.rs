@@ -58,6 +58,14 @@
 //!   filesystem whose changes it cannot all see, as NFS.
 //! - `FERRY_TEST_WATCHES=<count>`: the watcher adds at most that many
 //!   watches, as if the limit on them were reached there.
+//! - `FERRY_TEST_KERNEL=<role>`: the server of that role, `source` or
+//!   `destination`, says it is on another kernel than it is, as a server on
+//!   another host would, so that both sides of a transfer between two hosts
+//!   run on one machine.
+//! - `FERRY_TEST_NFS=<path>`: what is at that canonical path, or under it,
+//!   and nothing else, is taken for on NFS, on Linux, its handle made up
+//!   where its filesystem gives none; with `FERRY_TEST_FAIL=handle`, none
+//!   can be had.
 //!
 //! A server started on this machine inherits the client's environment, so a
 //! test sets them for the command it runs.
@@ -65,6 +73,8 @@
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+
+use crate::protocol::Role;
 
 static PANIC: OnceLock<Option<String>> = OnceLock::new();
 static FAIL: OnceLock<Option<String>> = OnceLock::new();
@@ -82,6 +92,9 @@ static CUT_STREAM: OnceLock<Option<String>> = OnceLock::new();
 static STAT_FAILS: OnceLock<Option<String>> = OnceLock::new();
 static UNWATCHED: OnceLock<Option<String>> = OnceLock::new();
 static WATCHES: OnceLock<Option<String>> = OnceLock::new();
+static KERNEL: OnceLock<Option<String>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static NFS: OnceLock<Option<String>> = OnceLock::new();
 
 /// The value of `variable`, in a debug build, read once.
 fn wanted(cell: &'static OnceLock<Option<String>>, variable: &str) -> Option<&'static str> {
@@ -237,6 +250,33 @@ pub fn unwatched() -> bool {
 pub fn watches() -> Option<usize> {
     wanted(&WATCHES, "FERRY_TEST_WATCHES")
         .map(|count| count.parse().expect("FERRY_TEST_WATCHES is a count"))
+}
+
+/// Whether the server of `role` says it is on another kernel, as
+/// `FERRY_TEST_KERNEL` says.
+pub fn on_another_kernel(role: Role) -> bool {
+    let role = match role {
+        Role::Source => "source",
+        Role::Destination => "destination",
+        Role::Watcher => return false,
+    };
+    wanted(&KERNEL, "FERRY_TEST_KERNEL") == Some(role)
+}
+
+/// Whether `FERRY_TEST_KERNEL` puts the two servers on different kernels.
+pub fn apart() -> bool {
+    wanted(&KERNEL, "FERRY_TEST_KERNEL").is_some()
+}
+
+/// Whether what `file` has open is taken for on NFS, or not, if
+/// `FERRY_TEST_NFS` says.
+#[cfg(target_os = "linux")]
+pub fn on_nfs(file: impl std::os::fd::AsFd) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    wanted(&NFS, "FERRY_TEST_NFS").map(|nfs| {
+        let file = format!("/proc/self/fd/{}", file.as_fd().as_raw_fd());
+        std::fs::read_link(file).is_ok_and(|path| path.starts_with(nfs))
+    })
 }
 
 /// The stream the client cuts short, if `FERRY_TEST_CUT_STREAM` says.

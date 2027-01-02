@@ -35,4 +35,8 @@ and writes what another machine sends. So, what each part trusts:
   signed, so this trusts GitHub, and the account that publishes them.
 - **The roots never overlap.** A DESTINATION that is SOURCE, is inside it,
   or holds it is refused, and the transfer stops if a mount puts one inside
-  the other while it runs.
+  the other while it runs. So it is for two Linux hosts that share a NAS
+  over NFS. It is not caught between two hosts on any other network
+  filesystem, with macOS, with the NAS itself, or through two exports of the
+  same files; nor, on one machine or two, where a directory inside SOURCE is
+  mounted in DESTINATION.

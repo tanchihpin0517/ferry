@@ -4,13 +4,14 @@
 //!
 //! Each server says what its root is, as its kernel knows it; see
 //! [`RootIdentity`]. Two roots are compared by device and inode, never by
-//! the text of their paths, and only when both servers run on the same
-//! kernel, where those mean the same thing.
+//! the text of their paths, when both servers run on the same kernel, where
+//! those mean the same thing; and by what NFS knows them by when they do
+//! not, as on two hosts that share a NAS; see [`crate::nfs`].
 
 use anyhow::{Result, bail};
 
 use super::ask::confirm_with;
-use crate::protocol::{FileKey, Guard, RootIdentity};
+use crate::protocol::{Guard, Identity, RootIdentity};
 use crate::remote::Location;
 use crate::transport::scope::Scope;
 
@@ -132,30 +133,53 @@ enum Overlap {
 
 /// How the roots overlap, if they do, as their chains say.
 fn overlap(source: &RootIdentity, destination: &RootIdentity) -> Option<Overlap> {
-    if !same_kernel(source, destination) {
-        return None;
-    }
-    let source_root = source.chain.first()?;
+    let (source_chain, destination_chain) = chains(source, destination);
+    let holds =
+        |chain: &[Identity], root: &Identity| *root != Identity::NotThere && chain.contains(root);
+    let source_root = source_chain.first()?;
     if destination.exists {
-        let destination_root = destination.chain.first()?;
-        if source_root == destination_root {
+        let destination_root = destination_chain.first()?;
+        if holds(&destination_chain[..1], source_root) {
             return Some(Overlap::Same);
         }
-        if destination.chain[1..].contains(source_root) {
+        if holds(&destination_chain[1..], source_root) {
             return Some(Overlap::DestinationInside);
         }
-        if source.chain[1..].contains(destination_root) {
+        if holds(&source_chain[1..], destination_root) {
             return Some(Overlap::SourceInside);
         }
         None
     } else {
         // Not there yet: it is to be made inside its nearest ancestor that
         // is, the first of its chain.
-        destination
-            .chain
-            .contains(source_root)
-            .then_some(Overlap::DestinationInside)
+        holds(&destination_chain, source_root).then_some(Overlap::DestinationInside)
     }
+}
+
+/// Each root and the directories above it, as the other side can tell them,
+/// the Source's first.
+fn chains(source: &RootIdentity, destination: &RootIdentity) -> (Vec<Identity>, Vec<Identity>) {
+    let same_kernel = same_kernel(source, destination);
+    let chain = |root: &RootIdentity| match same_kernel {
+        true => root.chain.iter().copied().map(Identity::Kernel).collect(),
+        false => root
+            .nfs
+            .iter()
+            .cloned()
+            .map(|key| key.map_or(Identity::NotThere, Identity::Nfs))
+            .collect(),
+    };
+    (chain(source), chain(destination))
+}
+
+/// Whether the two roots, on different kernels, are both on NFS, and could
+/// not be compared there.
+pub fn untold(source: &RootIdentity, destination: &RootIdentity) -> bool {
+    let on_nfs = |root: &RootIdentity| root.untold || matches!(root.nfs.first(), Some(Some(_)));
+    !same_kernel(source, destination)
+        && on_nfs(source)
+        && on_nfs(destination)
+        && (source.untold || destination.untold)
 }
 
 /// Whether two roots are on the same running kernel, where their devices and
@@ -211,19 +235,18 @@ fn dangerous(destination: &RootIdentity, to: &Named) -> Option<String> {
 }
 
 /// What each peer is kept from during the transfer, behind the check before
-/// it: the Source's scan from the Destination's root, and the Destination
-/// from the Source's root and each directory above it. Returns the
-/// Source's guard, then the Destination's. Roots on different kernels
-/// cannot be compared, and guard nothing.
+/// it: the Source's scan from the Destination's root, or the directory it is
+/// to be made in, and the Destination from the Source's root and each
+/// directory above it. Returns the Source's guard, then the Destination's.
+/// Roots on different kernels, and not on NFS, guard nothing.
 pub fn guards(source: &RootIdentity, destination: &RootIdentity) -> (Guard, Guard) {
-    if !same_kernel(source, destination) {
-        return (Guard::default(), Guard::default());
+    let (mut protect, mut avoid) = chains(source, destination);
+    avoid.truncate(1);
+    for chain in [&mut protect, &mut avoid] {
+        if chain.iter().all(|held| *held == Identity::NotThere) {
+            chain.clear();
+        }
     }
-    let avoid: Vec<FileKey> = if destination.exists {
-        destination.chain.first().copied().into_iter().collect()
-    } else {
-        Vec::new()
-    };
     (
         Guard {
             avoid,
@@ -231,7 +254,7 @@ pub fn guards(source: &RootIdentity, destination: &RootIdentity) -> (Guard, Guar
         },
         Guard {
             avoid: Vec::new(),
-            protect: source.chain.clone(),
+            protect,
         },
     )
 }
@@ -239,6 +262,7 @@ pub fn guards(source: &RootIdentity, destination: &RootIdentity) -> (Guard, Guar
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{FileKey, NfsKey};
 
     fn key(ino: u64) -> FileKey {
         FileKey { dev: 1, ino }
@@ -255,6 +279,7 @@ mod tests {
             exists,
             chain,
             homes: vec![b"/home/me".to_vec()],
+            ..RootIdentity::default()
         }
     }
 
@@ -366,6 +391,151 @@ mod tests {
         );
     }
 
+    /// What NFS knows a directory by, in the export `of`.
+    fn known(ino: u64, of: u8) -> NfsKey {
+        NfsKey {
+            ino,
+            kind: 16,
+            handle: vec![of, ino as u8],
+        }
+    }
+
+    /// A root on `kernel`, whose chain is `nfs`, the nearest first: each an
+    /// inode and its export, or not on NFS. No device and inode of it says
+    /// anything there.
+    fn on_nfs(kernel: &str, nfs: &[Option<(u64, u8)>], exists: bool) -> RootIdentity {
+        RootIdentity {
+            kernel: kernel.to_owned(),
+            nfs: nfs
+                .iter()
+                .map(|level| level.map(|(ino, of)| known(ino, of)))
+                .collect(),
+            ..root("/a", &[10], exists)
+        }
+    }
+
+    /// Two hosts mount one export, at a path of their own, one of them a
+    /// directory in it: what overlaps is refused as on one kernel.
+    #[test]
+    fn roots_that_overlap_on_nfs_are_refused_on_different_kernels() {
+        let export = Some((256, 1));
+        let (a, sub) = (Some((10, 1)), Some((11, 1)));
+        let source = |nfs: &[_]| on_nfs("one", nfs, true);
+        let there = |nfs: &[_]| on_nfs("two", nfs, true);
+        let missing = |nfs: &[_]| on_nfs("two", nfs, false);
+        let to = local("dst");
+        for delete in [false, true] {
+            for (from, into, says) in [
+                (
+                    source(&[a, export, None]),
+                    there(&[a, None, None]),
+                    "is src, the Source",
+                ),
+                (
+                    source(&[export, None]),
+                    there(&[export, None, None]),
+                    "is src, the Source",
+                ),
+                (
+                    source(&[a, export, None]),
+                    there(&[sub, a, export, None]),
+                    "is inside src",
+                ),
+                (
+                    source(&[a, None]),
+                    missing(&[a, export, None]),
+                    "is inside src",
+                ),
+                (
+                    source(&[a, None]),
+                    missing(&[sub, a, None]),
+                    "is inside src",
+                ),
+                (
+                    source(&[sub, a, export, None]),
+                    there(&[a, None]),
+                    "src, the Source, is inside dst",
+                ),
+                (
+                    source(&[a, export, None]),
+                    there(&[export, None]),
+                    "src, the Source, is inside dst",
+                ),
+                // The Source on a disk of its own, mounted in the NAS.
+                (
+                    source(&[None, a, export, None]),
+                    there(&[a, None]),
+                    "src, the Source, is inside dst",
+                ),
+            ] {
+                refused(verdict(&from, &into, delete, &to), says);
+            }
+        }
+    }
+
+    /// The same inode of another export, whose root has the same on every
+    /// one, or made again in the same export, is another directory; and what
+    /// is not on NFS on either side is never taken for the same.
+    #[test]
+    fn roots_on_different_kernels_apart_on_nfs_are_not_refused() {
+        let source = on_nfs("one", &[Some((256, 1)), None], true);
+        for (nfs, exists) in [
+            (&[Some((256, 2)), None][..], true),
+            (&[Some((10, 2)), Some((256, 2)), None], true),
+            (&[Some((10, 2)), Some((256, 2)), None], false),
+            (&[None, None], true),
+            (&[None, None], false),
+            (&[], true),
+        ] {
+            let destination = on_nfs("two", nfs, exists);
+            assert_eq!(
+                verdict(&source, &destination, true, &local("dst")),
+                Verdict::Ok
+            );
+            assert_eq!(
+                verdict(&destination, &source, true, &local("dst")),
+                Verdict::Ok
+            );
+            assert!(!untold(&source, &destination));
+        }
+        let neither = on_nfs("one", &[None, None], true);
+        let nor = on_nfs("two", &[None, None], true);
+        assert_eq!(verdict(&neither, &nor, true, &local("dst")), Verdict::Ok);
+        assert_eq!(guards(&neither, &nor), (Guard::default(), Guard::default()));
+        // On one kernel, what NFS says is not asked.
+        let same = on_nfs("one", &[Some((256, 1))], true);
+        let beside = RootIdentity {
+            chain: vec![key(99)],
+            ..same.clone()
+        };
+        assert_eq!(verdict(&same, &beside, true, &local("dst")), Verdict::Ok);
+    }
+
+    /// Both roots are on NFS, on two kernels, and what it knows one by could
+    /// not be had: said so; with one not on NFS, or on one kernel, there is
+    /// nothing to say.
+    #[test]
+    fn roots_on_nfs_that_cannot_be_compared_are_said_to_be() {
+        let told = |kernel| on_nfs(kernel, &[Some((10, 1)), None], true);
+        let not = |kernel| RootIdentity {
+            untold: true,
+            ..on_nfs(kernel, &[None, None], true)
+        };
+        assert!(untold(&told("one"), &not("two")));
+        assert!(untold(&not("one"), &told("two")));
+        assert!(untold(&not("one"), &not("two")));
+        assert!(!untold(&told("one"), &told("two")));
+        assert!(!untold(&not("one"), &not("one")));
+        let elsewhere = on_nfs("two", &[None, None], true);
+        assert!(!untold(&not("one"), &elsewhere));
+        assert!(!untold(&elsewhere, &not("one")));
+        // Neither can be refused.
+        assert_eq!(
+            verdict(&not("one"), &not("two"), true, &local("dst")),
+            Verdict::Ok
+        );
+    }
+
     #[test]
     fn sync_asks_before_emptying_root_or_a_home() {
         let a = root("/a", &[10], true);
@@ -428,10 +598,35 @@ mod tests {
         let a = root("/a", &[10], true);
         let b = root("/b", &[20], true);
         let (source, destination) = guards(&a, &b);
-        assert_eq!(source.avoid, vec![key(20)]);
-        assert_eq!(destination.protect, vec![key(10), key(1)]);
+        assert_eq!(source.avoid, vec![key(20).into()]);
+        assert_eq!(destination.protect, vec![key(10).into(), key(1).into()]);
         let mut elsewhere = b.clone();
         elsewhere.kernel = "another".to_owned();
         assert_eq!(guards(&a, &elsewhere), (Guard::default(), Guard::default()));
+        // One to be made is kept from by the directory it is made in.
+        let (source, _) = guards(&a, &root("/b/new", &[20], false));
+        assert_eq!(source.avoid, vec![key(20).into()]);
+    }
+
+    /// On different kernels, each is kept from the other by what NFS knows
+    /// it by; the Source's root stays the first of what is protected, where
+    /// it is not on NFS itself.
+    #[test]
+    fn guards_keep_each_peer_from_the_other_root_on_nfs() {
+        let nfs = |ino| Identity::Nfs(known(ino, 1));
+        let a = on_nfs("one", &[None, Some((10, 1)), None], true);
+        let b = on_nfs("two", &[Some((20, 1)), Some((256, 1)), None], true);
+        let (source, destination) = guards(&a, &b);
+        assert_eq!(source.avoid, vec![nfs(20)]);
+        assert_eq!(
+            destination.protect,
+            vec![Identity::NotThere, nfs(10), Identity::NotThere]
+        );
+        let (source, destination) = guards(&b, &a);
+        assert!(source.avoid.is_empty());
+        assert_eq!(
+            destination.protect,
+            vec![nfs(20), nfs(256), Identity::NotThere]
+        );
     }
 }

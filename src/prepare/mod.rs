@@ -17,7 +17,7 @@ mod start;
 use anyhow::Result;
 
 pub use install::RemoteOptions;
-pub use place::{Place, Places};
+pub use place::{Place, PlaceKey, Places};
 
 use crate::follow;
 use crate::monitor::client::Node;
@@ -69,6 +69,9 @@ pub struct Ready<'a> {
     /// The most streams a round has: as many as a transfer may, or, where
     /// each takes a session on a host, as many as `sshd` let through.
     most_streams: u8,
+    /// It was said, or need not be, that whether one root holds the other
+    /// cannot be told: once, not in each round of a watch.
+    said_untold: bool,
     under: Node,
 }
 
@@ -140,6 +143,7 @@ pub fn ready<'a>(request: Request<'a>, under: &Node) -> Result<Ready<'a>> {
         allow_dangerous_destination,
         cut_a_stream,
         most_streams,
+        said_untold: false,
         under: under.clone(),
     })
 }
@@ -179,11 +183,14 @@ pub fn round(ready: &mut Ready, hello: &impl Fn(Role, Vec<u8>) -> Hello) -> Resu
         allow_dangerous_destination,
         cut_a_stream,
         most_streams,
+        said_untold,
         under,
     } = ready;
     let hello = |role, root| Hello {
         placed: *placed && role == Role::Destination,
         root_name: root_name.clone(),
+        // Two places may be one machine, which the servers' kernels say.
+        apart: PlaceKey::of(source) != PlaceKey::of(destination) || crate::inject::apart(),
         ..hello(role, root)
     };
     let hello = &hello;
@@ -217,6 +224,16 @@ pub fn round(ready: &mut Ready, hello: &impl Fn(Role, Vec<u8>) -> Hello) -> Resu
     )?;
     // Agreed to once, a Destination is not asked about again.
     *allow_dangerous_destination = true;
+    if *delete
+        && !std::mem::replace(said_untold, true)
+        && plan::untold(&source_started.root, &destination_started.root)
+    {
+        crate::status::say(format_args!(
+            "warning: {shown_source} and {shown_destination} are both on NFS, and whether one \
+             holds the other cannot be told here: if {shown_destination} holds {shown_source}, \
+             sync deletes it"
+        ));
+    }
     // How many streams the transfer has, by the round trip to the farthest
     // host, as its link to Ferry's monitor there times it; a test may say.
     let count = crate::inject::streams().unwrap_or_else(|| {

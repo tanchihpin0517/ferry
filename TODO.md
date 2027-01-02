@@ -213,8 +213,9 @@ Legend: `[ ]` open, `[~]` in progress, `[x]` done.
   into or delete: the Source's scan stops at the Destination's root, and the
   Destination neither goes into the Source's root nor deletes it or a
   directory above it. `host:~` and `host:~/path` are the home directory, as
-  for scp. Roots on hosts that share a network filesystem are not compared
-  yet. Review items CLI-01, CLI-04, and DOC-01.
+  for scp. Roots on two Linux hosts that share a NAS over NFS are compared
+  by inode and file handle since; on other network filesystems, macOS, the
+  NAS itself, and through two exports, they are not. Review items CLI-01, CLI-04, and DOC-01.
 - [x] **35. Output and exit status.** Where the time went is said only
   with `--profile`, as step 33 said it after every summary (D8). A transfer
   that ran to its end exits with 23 where some entry failed, and 24 where
