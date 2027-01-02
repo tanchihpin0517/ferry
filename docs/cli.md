@@ -180,10 +180,38 @@ then ended, as it is when the transfer fails, as when the Source fails or a
 connection drops. When Ferry is killed with `SIGKILL`, the servers stop and
 clean up all the same, finding Ferry gone, at once on this machine, and on a
 host once its connection ends, or within 30 seconds of silence; only the
-`ssh` holding the connection stays. A file written without a name leaves
-nothing behind, even when Ferry is killed. Files already in place are
+`ssh` holding the connection stays. Files already in place are
 complete, so the next run sends only what is missing. A server that is
 stopped, as by Ctrl-Z or `SIGSTOP`, is said to be, and waited for.
+
+Only the server at DESTINATION itself killed outright, with no chance to
+clean up, can leave something behind: by `SIGKILL`, as from the system out
+of memory, by the machine going down, or by a second Ctrl-C within 3
+seconds of the first. A file still being written without a name goes with
+it. What may stay is a temporary file, beside the one it was for, named
+`.NAME.ferry-` and 16 hexadecimal digits, or, for a long name, `.ferry-` and
+the digits:
+
+- on Linux, where files are written without a name, only as one replaces
+  what is there, or a symlink or special file is made: it has the temporary
+  name for the moment before it is renamed, and its content is whole, and so
+  is what it was to replace, but for what the machine, going down, had not
+  yet put on storage;
+- where files are written under a temporary name, as on macOS or NFS, each
+  file being written, in part.
+
+The next `sync` deletes them, as it does whatever SOURCE does not have,
+unless a rule leaves them out. `copy`, which deletes nothing, leaves them:
+it cannot tell them from those of another Ferry at work there. To remove
+them by hand, make sure no Ferry is writing to DESTINATION, list them, look
+at the list, and then run the same with `-delete` at its end:
+
+```sh
+find DESTINATION -name '.*ferry-????????????????'
+```
+
+A directory Ferry made writable to work in may stay so too; the next run
+that goes into it gives it SOURCE's permissions.
 
 Sockets and devices that cannot be created without privilege are left out,
 with a warning once, a count, and a few of the paths:
