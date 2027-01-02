@@ -647,6 +647,14 @@ fn a_watch_of_a_host_holds_no_more_round_after_round() {
         });
     };
     (0..3).for_each(round);
+    // The first session's heartbeat ends at its next beat, up to 5 s after
+    // the host's monitor took the session's place: the link's is the one
+    // left.
+    until("the first session's heartbeat's end", &log, || {
+        let threads = fs::read_dir(format!("/proc/{root}/task")).unwrap();
+        let names = threads.filter_map(|thread| read(&thread.ok()?.path().join("comm")));
+        names.filter(|name| name.trim() == "heartbeat").count() == 1
+    });
     // Between rounds, once what ran in one is gone: what stays the same for
     // a while.
     let settled = || {
