@@ -44,6 +44,10 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   link already there: another user of the host could have had a file of
   yours overwritten. They are now in a directory only you may open, which
   the session makes, and removes as it ends.
+- **A transfer ends however many files of SOURCE cannot be opened, or
+  vanish before they are read.** Past 100,000 of them, it waited for ever:
+  each was still counted among the files asked for and not come, and the
+  Destination takes no more of the list while that many are.
 
 ## [0.24.0] - 2026-11-20
 

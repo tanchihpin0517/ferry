@@ -562,7 +562,8 @@ the [figure in Scan](#1-scan).
   A batch's files are asked for as the decider takes it, where the
   comparison found its directory, and take their names once the batch is
   made. It takes no more batches while 100,000 files it asked for have not
-  come, nor while the batches with the makers hold 100,000 entries: the
+  come, nor been said not to, as those the Source could not open, nor while
+  the batches with the makers hold 100,000 entries: the
   comparison waits for it, and the scan for the manifest's window. A first
   copy of a million empty files in one directory took the Destination 174
   to 188 MiB at its peak, where it took 710 to 759 MiB when all of a

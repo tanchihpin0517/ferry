@@ -582,7 +582,8 @@ enum Early {
     Hash([u8; 32]),
 }
 
-/// The IDs whose bytes came, a bit each: few bytes for millions of files.
+/// The IDs whose bytes came, or never will, a bit each: few bytes for
+/// millions of files.
 /// Only an ID that had a target is inserted, so a Source gone wrong cannot
 /// make it grow beyond the manifest.
 #[derive(Default)]
@@ -618,8 +619,9 @@ struct Files {
     /// once the needs end, as from a Source that sends ahead, as a test's
     /// may.
     early: VecDeque<(FileId, Early)>,
-    /// The IDs whose bytes came: a whole file a second time, or a file in
-    /// segments after it was whole, is the Source's bug, told at once.
+    /// The IDs whose bytes came, or that the Source said it could not open:
+    /// a whole file a second time, a file in segments after it was whole, or
+    /// any of one not opened, is the Source's bug, told at once.
     arrived: Arrived,
     /// The files coming in segments, and those failed, whose segments still
     /// to come are dropped; one written is let go of.
@@ -698,9 +700,9 @@ impl Files {
     }
 }
 
-/// How many files asked for, none of whose bytes have come, the decider
-/// holds before it takes another part: as many as the Source's scan lets
-/// wait to be sent.
+/// How many files asked for, none of whose bytes have come, nor been said
+/// not to, the decider holds before it takes another part: as many as the
+/// Source's scan lets wait to be sent.
 pub(super) const ASKED_AT_ONCE: usize = 100_000;
 
 /// How many entries the parts given out, or waiting, have, before the
@@ -897,7 +899,7 @@ impl Decider {
                 result,
                 warned,
             } => self.finished(&path, &entry, result, warned, commands)?,
-            Event::Unread(id) => self.directories.settle(id, commands),
+            Event::Unread(id) => self.unread(id, commands),
             // What comes after what waits to be asked for waits too, so that
             // what came is taken in the order it came.
             Event::Parts(parts) => {
@@ -1531,6 +1533,18 @@ impl Decider {
         let target = Target { entry, ..target };
         let shown = self.shown_of(&target);
         Ok(Some((target, shown, hash)))
+    }
+
+    /// The Source could not open a needed file, or it had vanished: none of
+    /// its bytes come, so it is let go of, as one whose bytes came is, and is
+    /// no longer one of the files asked for that [`ASKED_AT_ONCE`] bounds;
+    /// and its directory has one fewer to wait for. One not waited for, or
+    /// some of whose bytes came, is nothing.
+    fn unread(&mut self, id: FileId, commands: &mut Vec<Command>) {
+        if self.files.targets.remove(&id).is_some() {
+            self.files.arrived.insert(id);
+            self.directories.settle(id, commands);
+        }
     }
 
     /// How the needed file going to `target` is shown: the root, a file, by
@@ -2492,6 +2506,87 @@ mod tests {
         assert!(!decider.takes_parts());
         on(&mut decider, made(0));
         assert!(decider.takes_parts());
+    }
+
+    /// Files the Source could not open are no longer among those asked for
+    /// that have not come, which hold the next part back: once they all are
+    /// said so, it is taken, however many there are. Their directory is
+    /// finished without them, and nothing is held of them at the end.
+    #[test]
+    fn files_the_source_could_not_open_do_not_hold_the_next_part_back() {
+        let mut decider = run_decider();
+        decider.on(Event::Root {
+            entry: directory(0, b""),
+            verdict: Verdict::Content,
+            warned: Vec::new(),
+        });
+        let many = ASKED_AT_ONCE as FileId;
+        let entries: Vec<Entry> = (1..=many)
+            .map(|id| entry(id, format!("f{id:06}").as_bytes(), Kind::File, 1))
+            .collect();
+        let verdicts = vec![Verdict::Content; entries.len()];
+        decider.on(Event::Compared(compared(b"", entries, verdicts, false)));
+        decider.on(made(0));
+        assert!(!decider.takes_parts());
+        for id in 1..=many {
+            assert!(on(&mut decider, Event::Unread(id)).is_empty());
+        }
+        assert!(decider.takes_parts(), "{:?}", decider.held());
+        let last = compared(
+            b"",
+            vec![entry(many + 1, b"z", Kind::File, 1)],
+            vec![Verdict::Content],
+            true,
+        );
+        decider.on(Event::Compared(last));
+        decider.on(made(1));
+        decider.on(Event::Ended);
+        assert_eq!(
+            on(&mut decider, Event::Unread(many + 1)),
+            ["finish "],
+            "its directory waits for no other"
+        );
+        // None is failed again, as never sent.
+        assert!(on(&mut decider, Event::DataEnd(0)).is_empty());
+        decider.on(finished(b"", 0));
+        assert!(decider.is_finished());
+        assert!(decider.held().is_empty());
+    }
+
+    /// Bytes, or the hash, of a file the Source said it could not open are
+    /// refused at once, as what comes twice is, before the needs end too:
+    /// not kept as of a file still to be asked for, for what comes after to
+    /// wait behind.
+    #[test]
+    fn what_comes_of_a_file_said_not_opened_is_refused() {
+        let hash = || {
+            Event::Hash(FileHash {
+                file: 1,
+                hash: [0; 32],
+            })
+        };
+        for (event, why) in [
+            (
+                Event::Parts(vec![whole(1, 3)]),
+                "stop: the Source sent ID 1 twice",
+            ),
+            (
+                Event::Parts(vec![segment(1, 0, block::SEGMENT + 1, 1)]),
+                "stop: the Source sent ID 1 twice",
+            ),
+            (hash(), "stop: the Source sent the hash of unneeded ID 1"),
+        ] {
+            let mut decider = run_decider();
+            let part = compared(
+                b"",
+                vec![entry(1, b"f", Kind::File, 3)],
+                vec![Verdict::Content],
+                false,
+            );
+            decider.on(Event::Compared(part));
+            decider.on(Event::Unread(1));
+            assert_eq!(on(&mut decider, event), [why]);
+        }
     }
 
     /// A directory finished, as the finishers say.
