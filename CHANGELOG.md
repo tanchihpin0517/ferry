@@ -82,11 +82,12 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   looking at a directory of DESTINATION failed, as a network filesystem may
   for a moment, one that a rule such as `--exclude=private/` keeps was
   deleted with all it held, and so was what a mount point held, with `-x`,
-  the exit status 0 and nothing said. So it was where the metadata of what
-  SOURCE could not read was to tell another name for it. What cannot be
-  looked at now stays, with the directories that hold it, is reported, and
-  the transfer exits with 23; `-x` stops the transfer where the filesystem
-  to stay on cannot be told, rather than go on without it.
+  the exit status 0 and nothing said. So could be what DESTINATION has of a
+  file SOURCE could not read, where the filesystem ignores case and the two
+  names differ in it. What cannot be looked at now stays, with the
+  directories that hold it, is reported, and the transfer exits with 23;
+  `-x` stops the transfer where the filesystem to stay on cannot be told,
+  rather than go on without it.
 - **A transfer ends however many files of SOURCE cannot be opened, or
   vanish before they are read.** Past 100,000 of them, it waited for ever:
   each was still counted among the files asked for and not come, and the
