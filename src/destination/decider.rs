@@ -25,7 +25,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::block::{self, Shared};
 use crate::compare::{Extras, Verdict, Verdicts};
@@ -36,7 +36,7 @@ use crate::report::{Count, Listed, Shown, ShownPath, Transfer};
 
 use super::MissingParent;
 use super::apply::Warned;
-use super::receive::{Announced, Compared, Replacing};
+use super::receive::{Announced, Compared, Replaced, Replacing};
 use super::rename::{RENAMING, Renamed};
 use super::write::{Batched, Job, Partial, Ready, Target};
 
@@ -420,6 +420,15 @@ pub(super) enum Command {
         path: Vec<u8>,
         extras: Extras,
         kept: Vec<Vec<u8>>,
+    },
+    /// Report what a dry run of `sync` lists of a part, where a directory is
+    /// in the way of any of its entries: in order, each one listed, after so
+    /// many of `deleted`, the next ones, by their paths from the directory at
+    /// `path`, read back a chunk at a time.
+    ListReplaced {
+        path: Vec<u8>,
+        deleted: Extras,
+        listed: Vec<(usize, Option<Listed>)>,
     },
     /// Report a line for standard error.
     Say(String),
@@ -2094,7 +2103,7 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) -> Result<()
         path,
         entries,
         verdicts,
-        replacing,
+        replaced,
         ..
     } = done;
     let Verdicts {
@@ -2102,6 +2111,13 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) -> Result<()
         failures: uncompared,
         unopened,
     } = verdicts;
+    let replaced = replaced
+        .transpose()
+        .with_context(|| format!("compare {}", shown.path(&path, true).printable()))?;
+    let (replacing, deleted) = match replaced {
+        Some(Replaced { entries, deleted }) => (entries, Some(deleted)),
+        None => (Vec::new(), None),
+    };
     let mut listed = Vec::new();
     let mut replacing = replacing.into_iter().peekable();
     for (entry, verdict) in entries.iter().zip(&verdicts) {
@@ -2109,6 +2125,7 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) -> Result<()
         // In `sync`, a directory something else replaces is deleted, with
         // all it holds, or what of it does not stay: said so, as a run would
         // do.
+        let mut before = 0;
         if let Some(Replacing {
             deleted, protected, ..
         }) = replacing.next_if(|replaced| replaced.id == entry.id)
@@ -2120,19 +2137,18 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) -> Result<()
                     &io::Error::other(crate::fsys::Protected).into()
                 ));
             }
-            listed.extend(deleted.into_iter().map(|(lost, is_directory)| {
-                let lost = shown.path(&manifest::join(&path, &lost), is_directory);
-                Listed::to_delete(lost.into_bytes())
-            }));
+            before = deleted;
         }
-        if !verdict.is_listed() {
-            continue;
+        let itself = verdict.is_listed().then(|| {
+            Listed::to_copy(
+                shown
+                    .path(&child(), entry.kind == Kind::Directory)
+                    .into_bytes(),
+            )
+        });
+        if before > 0 || itself.is_some() {
+            listed.push((before, itself));
         }
-        listed.push(Listed::to_copy(
-            shown
-                .path(&child(), entry.kind == Kind::Directory)
-                .into_bytes(),
-        ));
     }
     let failed = tell_uncompared(
         shown,
@@ -2142,8 +2158,19 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) -> Result<()
         unopened.as_deref(),
         commands,
     );
-    if !listed.is_empty() {
-        commands.push(Command::Listed(listed));
+    match deleted {
+        Some(deleted) => commands.push(Command::ListReplaced {
+            path,
+            deleted,
+            listed,
+        }),
+        None if listed.is_empty() => {}
+        None => commands.push(Command::Listed(
+            listed
+                .into_iter()
+                .filter_map(|(_, itself)| itself)
+                .collect(),
+        )),
     }
     ask_for(&entries, &verdicts, &failed, commands);
     Ok(())
@@ -2477,7 +2504,7 @@ mod tests {
             unreadable: Vec::new(),
             kept: Vec::new(),
             undeleted: Vec::new(),
-            replacing: Vec::new(),
+            replaced: None,
             unnamed: false,
             let_in: false,
             refused: false,
@@ -2798,6 +2825,22 @@ mod tests {
                         .collect();
                     format!("listed {}", listed.join(" "))
                 }
+                Command::ListReplaced {
+                    path,
+                    deleted,
+                    listed,
+                } => {
+                    let of = listed.iter().map(|(before, _)| before).sum::<usize>();
+                    assert_eq!(of, deleted.len(), "each is of an entry");
+                    let listed = listed.iter().map(|(before, entry)| {
+                        let entry = entry
+                            .as_ref()
+                            .map(|entry| format!(" +{}", shown(&entry.path)));
+                        let before = (*before > 0).then(|| format!(" -{before}"));
+                        before.unwrap_or_default() + &entry.unwrap_or_default()
+                    });
+                    format!("listed of {:?}{}", shown(path), listed.collect::<String>())
+                }
                 Command::Say(line) => format!("say {line}"),
                 Command::Fail { said, result } => match said {
                     Some(said) => format!("fail {result:?}, said {said}"),
@@ -3048,16 +3091,19 @@ mod tests {
             (b"y".to_vec(), true),
         ])));
         part.kept = vec![b"K".to_vec()];
-        part.replacing = vec![Replacing {
-            id: 1,
-            deleted: vec![(b"f".to_vec(), true)],
-            protected: false,
-        }];
+        part.replaced = Some(Ok(Replaced {
+            entries: vec![Replacing {
+                id: 1,
+                deleted: 1,
+                protected: false,
+            }],
+            deleted: Extras::of(vec![(b"f".to_vec(), true)]),
+        }));
         assert_eq!(
             on(&mut decider, Event::Compared(part)),
             [
                 "list 2 extras of \"\", keeping [\"K\"]",
-                "listed -f/ +f +d/",
+                "listed of \"\" -1 +f +d/",
                 "count Needed 1",
                 "count ToSend 4",
                 "Files([1, 2])",

@@ -272,7 +272,8 @@ number in the figure's second phase.
   same way, each within the same bound: on the Source, the subdirectories
   still to list, those sent and not listed yet, and the entries sent and not
   said compared; on the Destination, its listing, the names of its
-  subdirectories, what `sync` deletes in it, its batches held for `sync`,
+  subdirectories, what `sync` deletes in it, what a dry run lists of the
+  directories in its entries' way, its batches held for `sync`,
   what the check keeps of those it announced, and what the decider is to
   know of them; see [Compare](#2-compare). Records kept in the order of
   their keys are found by key reading one block, the block last read kept,
