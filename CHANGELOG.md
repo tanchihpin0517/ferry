@@ -37,6 +37,13 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 - **`--watch` with a host holds no more round after round.** Each round left
   one file descriptor open, and one of many rounds would have run out of
   them.
+- **Security: on a host, Ferry no longer writes through what another user
+  put in its way in `/tmp`.** While it prepares there, its session kept two
+  files under `/tmp` whose names could be foreseen,
+  `/tmp/ferry-session.PID` and the same with `.watch`, and wrote through a
+  link already there: another user of the host could have had a file of
+  yours overwritten. They are now in a directory only you may open, which
+  the session makes, and removes as it ends.
 
 ## [0.24.0] - 2026-11-20
 
