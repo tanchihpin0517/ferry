@@ -123,7 +123,8 @@ fn fake_ssh(temp: &Path) -> PathBuf {
              shift\ndone\nshift 2\n\
              if [ \"$kind\" = session ]; then case \"$1\" in *'{join}'*) kind=channel ;; esac; fi\n\
              if [ \"$kind\" = channel ]; then\n\
-             n=1\nuntil (set -C; : > \"{temp}/channel.$n\") 2>/dev/null; do n=$((n + 1)); done\n\
+             n=1\nuntil (set -C; : > \"{temp}/channel.$n\") 2>/dev/null; do\n\
+             [ -e \"{temp}/channel.$n\" ] || exit 255; n=$((n + 1)); done\n\
              bad=\ncase \"$FAKE_BAD\" in *\" $n \"*) bad=1 ;; esac\n\
              if [ -e \"{temp}/bad\" ]; then bad=1; fi\n\
              if [ -n \"$bad\" ]; then\n\

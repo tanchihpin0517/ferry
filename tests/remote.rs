@@ -2692,18 +2692,35 @@ fn a_host_cleans_up_after_a_client_killed() {
     all_gone(&[&monitor, &server], "after the client was killed");
 }
 
+/// Shell that takes the next number, from 1, as `n`, for a channel a fake
+/// `ssh` opens, in `temp`. The shell itself takes one, as
+/// `tests/channels.rs`'s does, and no two take the same, where two streams
+/// that open at once, each counting the log's lines, would both count the
+/// last. One that cannot be taken, as once `temp` is gone, ends it.
+fn takes_a_number(temp: &Path) -> String {
+    let channel = temp.join("channel");
+    format!(
+        "n=1\nuntil (set -C; : > \"{0}.$n\") 2>/dev/null; do \
+         [ -e \"{0}.$n\" ] || exit 255; n=$((n + 1)); done\n",
+        channel.display()
+    )
+}
+
 /// A fake `ssh` that forwards channels, as [`forwarding_ssh`] does, but
-/// stalls the `stopped`th, counted from 1, once the third opens: neither side
-/// hears from the other on it any more, and it does not close, as when an
-/// SSH connection drops without a word. Copying to a host, the first is the
-/// one the monitor is followed by, and the second the server's control
-/// connection; the third is the stream. Its relay stays, rather than being
-/// stopped by a signal: a stopped process in a process group left orphaned
-/// would have the system hang up on the whole group, the test among it.
+/// stalls the `stopped`th, counted from 1, once the last of `streams` opens:
+/// neither side hears from the other on it any more, and it does not close,
+/// as when an SSH connection drops without a word. Copying to a host, the
+/// first is the one the monitor is followed by, and the second the server's
+/// control connection; the rest are the streams, as many as the test says by
+/// `FERRY_TEST_STREAMS` too: how many there are goes with the round trip
+/// otherwise, which a slow machine makes longer. Its relay stays, rather
+/// than being stopped by a signal: a stopped process in a process group left
+/// orphaned would have the system hang up on the whole group, the test among
+/// it.
 /// With `way` "down", it stalls only what comes from the host. `stopped`
 /// may name several, as "1 2 3", which then stall together, as every channel
 /// of one SSH connection does once it drops.
-fn stalling_ssh(temp: &Path, stopped: &str, way: &str) -> PathBuf {
+fn stalling_ssh(temp: &Path, streams: usize, stopped: &str, way: &str) -> PathBuf {
     let path = temp.join("stalling-ssh");
     fs::write(
         &path,
@@ -2713,12 +2730,14 @@ fn stalling_ssh(temp: &Path, stopped: &str, way: &str) -> PathBuf {
              while [ \"$1\" != -- ]; do case \"$1\" in -W) w=$2; kind=forward; shift ;; esac; shift; done\n\
              shift 2\necho \"$kind $$\" >> \"$log\"\n\
              if [ -n \"$w\" ]; then\n\
-             n=$(grep -c '^forward' \"$log\")\n\
-             if [ \"$n\" = 3 ]; then for s in {stopped}; do : > {stall}-$s; done; fi\n\
+             {number}\
+             if [ \"$n\" = {last} ]; then for s in {stopped}; do : > {stall}-$s; done; fi\n\
              FERRY_TEST_RELAY_STALL={stall}-$n; export FERRY_TEST_RELAY_STALL\n\
              FERRY_TEST_RELAY_STALL_WAY={way}; export FERRY_TEST_RELAY_STALL_WAY\n\
              exec {ferry} relay \"$w\"\nfi\nexec sh -c \"$1\"\n",
             log = temp.join("log").display(),
+            number = takes_a_number(temp),
+            last = 2 + streams,
             stall = temp.join("stall").display(),
             ferry = env!("CARGO_BIN_EXE_ferry"),
         ),
@@ -2729,7 +2748,8 @@ fn stalling_ssh(temp: &Path, stopped: &str, way: &str) -> PathBuf {
 }
 
 /// A fake `ssh` that forwards channels, as [`stalling_ssh`] does, but
-/// carries the third, the stream, at `pace` bytes a second each way, and,
+/// carries the third, the one stream there is to be, as with
+/// `FERRY_TEST_STREAMS=1`, at `pace` bytes a second each way, and,
 /// once it opens, holds up those `stalled` names, `way` as there, while
 /// their files are there, until the test removes them: as a slow connection
 /// on which the heartbeat waits behind the data.
@@ -2744,13 +2764,14 @@ fn slow_ssh(temp: &Path, stalled: &str, way: &str, pace: u64) -> PathBuf {
              while [ \"$1\" != -- ]; do case \"$1\" in -W) w=$2; kind=forward; shift ;; esac; shift; done\n\
              shift 2\necho \"$kind $$\" >> \"$log\"\n\
              if [ -n \"$w\" ]; then\n\
-             n=$(grep -c '^forward' \"$log\")\n\
+             {number}\
              if [ \"$n\" = 3 ]; then for s in {stalled}; do : > {stall}-$s; done\n\
              FERRY_TEST_RELAY_PACE={pace}; export FERRY_TEST_RELAY_PACE; fi\n\
              FERRY_TEST_RELAY_STALL={stall}-$n; export FERRY_TEST_RELAY_STALL\n\
              FERRY_TEST_RELAY_STALL_WAY={way}; export FERRY_TEST_RELAY_STALL_WAY\n\
              exec {ferry} relay \"$w\"\nfi\nexec sh -c \"$1\"\n",
             log = temp.join("log").display(),
+            number = takes_a_number(temp),
             stall = temp.join("stall").display(),
             ferry = env!("CARGO_BIN_EXE_ferry"),
         ),
@@ -2815,6 +2836,7 @@ fn a_heartbeat_behind_the_data_takes_nothing_for_lost() {
             .env("FERRY_SSH", slow_ssh(temp.path(), stalled, way, 256 << 10))
             .env("FERRY_HOME", temp.path().join("home"))
             .env("FERRY_TEST_SILENCE", "3")
+            .env("FERRY_TEST_STREAMS", "1")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2849,7 +2871,7 @@ fn a_monitor_no_longer_heard_from_is_said_to_be_gone() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("home")).unwrap();
     tree(&temp.path().join("source"));
-    let ssh = stalling_ssh(temp.path(), "1", "down");
+    let ssh = stalling_ssh(temp.path(), 1, "1", "down");
     let started = std::time::Instant::now();
     // The writers wait 5 s as they start, for the transfer to last past the
     // silence allowed.
@@ -2858,7 +2880,11 @@ fn a_monitor_no_longer_heard_from_is_said_to_be_gone() {
         &ssh,
         &format!("{}/", temp.path().join("source").display()),
         &format!("host:{}", temp.path().join("pushed").display()),
-        &[("FERRY_TEST_SILENCE", "3"), ("FERRY_TEST_STALL", "writer")],
+        &[
+            ("FERRY_TEST_SILENCE", "3"),
+            ("FERRY_TEST_STALL", "writer"),
+            ("FERRY_TEST_STREAMS", "1"),
+        ],
     );
     let elapsed = started.elapsed();
     let alive = |id: u32| {
@@ -2970,31 +2996,47 @@ fn a_monitor_whose_first_connection_says_nothing_ends() {
 
 /// Once every channel of a host's SSH connection stalls, as when it drops
 /// without a word, though none closes, the client takes the host for lost
-/// once its heartbeat is silent, says so, and ends, rather than waiting.
+/// once its heartbeat is silent, says so, and ends, rather than waiting,
+/// however many streams there are.
 #[test]
 fn a_host_whose_connection_stalls_is_taken_for_lost() {
-    let temp = tempfile::tempdir().unwrap();
-    fs::create_dir(temp.path().join("home")).unwrap();
-    tree(&temp.path().join("source"));
-    let ssh = stalling_ssh(temp.path(), "1 2 3", "both");
-    let started = std::time::Instant::now();
-    // The writers wait 5 s as they start, for the transfer to last past the
-    // silence allowed.
-    let (output, ran) = copy_through(
-        temp.path(),
-        &ssh,
-        &format!("{}/", temp.path().join("source").display()),
-        &format!("host:{}", temp.path().join("pushed").display()),
-        &[("FERRY_TEST_SILENCE", "3"), ("FERRY_TEST_STALL", "writer")],
-    );
-    let elapsed = started.elapsed();
-    for (_, stopped) in ran.iter().filter(|(kind, _)| kind == "forward") {
-        let _ = Command::new("sh")
-            .args(["-c", &format!("kill -KILL {stopped} 2>/dev/null")])
-            .status();
+    for streams in [1, 2, 8] {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("home")).unwrap();
+        tree(&temp.path().join("source"));
+        let channels = 2 + streams;
+        let every: Vec<String> = (1..=channels).map(|n| n.to_string()).collect();
+        let ssh = stalling_ssh(temp.path(), streams, &every.join(" "), "both");
+        let started = std::time::Instant::now();
+        // The writers wait 5 s as they start, for the transfer to last past
+        // the silence allowed.
+        let (output, ran) = copy_through(
+            temp.path(),
+            &ssh,
+            &format!("{}/", temp.path().join("source").display()),
+            &format!("host:{}", temp.path().join("pushed").display()),
+            &[
+                ("FERRY_TEST_SILENCE", "3"),
+                ("FERRY_TEST_STALL", "writer"),
+                ("FERRY_TEST_STREAMS", &streams.to_string()),
+            ],
+        );
+        let elapsed = started.elapsed();
+        let forwards = || ran.iter().filter(|(kind, _)| kind == "forward");
+        for (_, stopped) in forwards() {
+            let _ = Command::new("sh")
+                .args(["-c", &format!("kill -KILL {stopped} 2>/dev/null")])
+                .status();
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let what = format!("{streams} streams: {stderr}");
+        // All there were to be opened, and so all stalled.
+        assert_eq!(forwards().count(), channels, "{what}");
+        assert!(!output.status.success(), "{what}");
+        assert!(stderr.contains("nothing came from it for 3 s"), "{what}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(40),
+            "{what}: {elapsed:?}"
+        );
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("nothing came from it for 3 s"), "{stderr}");
-    assert!(elapsed < std::time::Duration::from_secs(40), "{elapsed:?}");
 }
