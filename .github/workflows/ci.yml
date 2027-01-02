@@ -150,7 +150,8 @@ jobs:
       fail-fast: false
       matrix:
         # ext4-casefold: a directory that ignores case, as on a Mac.
-        fs: [xfs, btrfs, ext4-casefold]
+        # nfs: mounted from the runner itself, for two hosts that share a NAS.
+        fs: [xfs, btrfs, ext4-casefold, nfs]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
@@ -162,6 +163,8 @@ jobs:
         with:
           tool: cargo-nextest
       - run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes xfsprogs btrfs-progs
+      - if: matrix.fs == 'nfs'
+        run: sudo apt-get install --no-install-recommends --yes nfs-kernel-server
       - run: make filesystem-test FS=${{ matrix.fs }}
 
   # What only root can do, owners mapped or kept, setuid bits, devices and a
