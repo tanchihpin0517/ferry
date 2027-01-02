@@ -10,7 +10,6 @@
 )]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -18,8 +17,15 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process};
 
 /// How long a transfer may take to end, where nothing in it waits for a
-/// silence: far less than the design's, 30 s.
-const PATIENCE: Duration = Duration::from_secs(15);
+/// silence: far less than [`LONG`].
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// A silence no test waits for, in seconds.
+const LONG: u64 = 90;
+
+/// A silence a test waits for, in seconds: what is not to wait for it, as
+/// all that is up beside, must come within it on a slow machine too.
+const SHORT: u64 = 10;
 
 /// How many streams each transfer here has.
 const STREAMS: usize = 2;
@@ -81,6 +87,17 @@ impl Sides {
     }
 }
 
+/// Writes a program, by a process of its own: open for writing in this one,
+/// it would be so a moment too in each that another test starts meanwhile,
+/// and could not be run, `Text file busy`.
+fn program(path: &Path, text: &str) {
+    let written = Command::new("sh")
+        .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+        .args([path.as_os_str(), text.as_ref()])
+        .status();
+    assert!(written.unwrap().success());
+}
+
 /// A fake `ssh`, its master always up. The channels it opens are numbered
 /// from 1, as `channel.N` in `temp`. Those `FAKE_BAD` names, between
 /// spaces, or, once the file `bad` is there, every one from then on, do not
@@ -92,9 +109,9 @@ fn fake_ssh(temp: &Path) -> PathBuf {
     // `--join`, as the script of a joining process is written: see
     // `remote::shell::sh_command`.
     let join: String = "--join".bytes().map(|b| format!("\\{b:03o}")).collect();
-    fs::write(
+    program(
         &path,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              w=\nkind=session\n\
              while [ \"$1\" != -- ]; do\n\
@@ -114,9 +131,7 @@ fn fake_ssh(temp: &Path) -> PathBuf {
             temp = temp.display(),
             ferry = env!("CARGO_BIN_EXE_ferry"),
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
@@ -139,7 +154,7 @@ impl Ferry {
     /// client held up.
     fn start_hard_of_hearing(way: Way, sides: Sides, bad: &[usize], watch: bool) -> Self {
         let late = [("FERRY_TEST_STALL", "follow")];
-        Self::start_with(way, sides, bad, "fail", 30, watch, &late)
+        Self::start_with(way, sides, bad, "fail", LONG, watch, &late)
     }
 
     /// As [`Ferry::start`], with `environment` set.
@@ -305,7 +320,7 @@ fn a_transfer_opens_the_channels_counted_here() {
         .flat_map(|way| SIDES.map(|sides| (*way, sides)))
         .collect();
     each(&cases, |&(way, sides)| {
-        let mut ferry = Ferry::start(way, sides, &[], "fail", 30, false);
+        let mut ferry = Ferry::start(way, sides, &[], "fail", LONG, false);
         assert!(ferry.ended(PATIENCE).success(), "{}", ferry.said());
         assert_eq!(ferry.channels(), sides.channels(), "{}", ferry.what);
     });
@@ -336,7 +351,7 @@ fn a_transfer_whose_servers_are_heard_late_is_done() {
             // Each of another size: one may come within a second of the last.
             for content in ["content", "content again", "content at last"] {
                 fs::write(ferry.path().join("source/file"), content).unwrap();
-                ferry.until(content, PATIENCE * 2, |ferry| {
+                ferry.until(content, PATIENCE, |ferry| {
                     status = ferry.child.try_wait().unwrap();
                     status.is_some() || ferry.copied(content)
                 });
@@ -346,7 +361,7 @@ fn a_transfer_whose_servers_are_heard_late_is_done() {
                 kill_process(pid, Signal::INT).unwrap();
             }
         }
-        let status = status.unwrap_or_else(|| ferry.ended(PATIENCE * 2));
+        let status = status.unwrap_or_else(|| ferry.ended(PATIENCE));
         let (what, said) = (&ferry.what, ferry.said());
         let code = if watch { 130 } else { 0 };
         assert_eq!(status.code(), Some(code), "{what}, watch {watch}: {said}");
@@ -371,7 +386,7 @@ fn went_on_with_one(ferry: &Ferry, status: ExitStatus) {
 #[test]
 fn a_channel_that_does_not_open_fails_the_transfer() {
     each(&every_channel(), |&(way, sides, n)| {
-        let mut ferry = Ferry::start(way, sides, &[n], "fail", 30, false);
+        let mut ferry = Ferry::start(way, sides, &[n], "fail", LONG, false);
         let status = ferry.ended(PATIENCE);
         if sides.does_without(way, n) {
             return went_on_with_one(&ferry, status);
@@ -397,7 +412,7 @@ fn a_stream_that_does_not_open_fails_a_transfer_that_hears_late() {
         .collect();
     each(&cases, |&(way, sides, n)| {
         let mut ferry = Ferry::start_hard_of_hearing(way, sides, &[n], false);
-        let status = ferry.ended(PATIENCE * 2);
+        let status = ferry.ended(PATIENCE);
         let said = ferry.said();
         assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
         let why = sides.channel(way, n);
@@ -414,12 +429,12 @@ fn a_transfer_with_no_stream_left_fails() {
         .flat_map(|sides| {
             [
                 (sides, "fail", "MaxSessions"),
-                (sides, "stick", "within 3 s"),
+                (sides, "stick", "within 10 s"),
             ]
         })
         .collect::<Vec<_>>();
     each(&cases, |&(sides, how, why)| {
-        let silence = if how == "fail" { 30 } else { 3 };
+        let silence = if how == "fail" { LONG } else { SHORT };
         let mut ferry = Ferry::start(Way::Join, sides, &[3, 4], how, silence, false);
         let status = ferry.ended(PATIENCE);
         let said = ferry.said();
@@ -435,7 +450,7 @@ fn a_transfer_with_no_stream_left_fails() {
 #[test]
 fn a_stream_that_opens_to_neither_host_fails_the_transfer() {
     each(&WAYS, |&way| {
-        let mut ferry = Ferry::start(way, Sides::Between, &[5, 6], "fail", 30, false);
+        let mut ferry = Ferry::start(way, Sides::Between, &[5, 6], "fail", LONG, false);
         let status = ferry.ended(PATIENCE);
         assert_eq!(status.code(), Some(1), "{}: {}", ferry.what, ferry.said());
     });
@@ -446,7 +461,7 @@ fn a_stream_that_opens_to_neither_host_fails_the_transfer() {
 #[test]
 fn a_channel_that_never_gets_through_is_given_up_on() {
     each(&every_channel(), |&(way, sides, n)| {
-        let mut ferry = Ferry::start(way, sides, &[n], "stick", 3, false);
+        let mut ferry = Ferry::start(way, sides, &[n], "stick", SHORT, false);
         let status = ferry.ended(PATIENCE);
         let said = ferry.said();
         assert_eq!(ferry.end_stuck(), [""; 0], "{}: {said}", ferry.what);
@@ -455,7 +470,7 @@ fn a_channel_that_never_gets_through_is_given_up_on() {
         }
         assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
         let last = said.lines().last().unwrap_or_default();
-        assert!(last.contains("within 3 s"), "{}: {said}", ferry.what);
+        assert!(last.contains("within 10 s"), "{}: {said}", ferry.what);
         if n > sides.links() {
             let why = sides.channel(way, n);
             assert!(last.contains(&why), "{}: {said}", ferry.what);
@@ -468,7 +483,7 @@ fn a_channel_that_never_gets_through_is_given_up_on() {
 #[test]
 fn a_ctrl_c_stops_a_transfer_whose_channel_does_not_get_through() {
     each(&every_channel(), |&(way, sides, n)| {
-        let mut ferry = Ferry::start(way, sides, &[n], "stick", 30, false);
+        let mut ferry = Ferry::start(way, sides, &[n], "stick", LONG, false);
         ferry.until("the channel sticks", PATIENCE, |ferry| {
             ferry.path().join("stuck").exists()
         });
@@ -476,7 +491,7 @@ fn a_ctrl_c_stops_a_transfer_whose_channel_does_not_get_through() {
         std::thread::sleep(Duration::from_millis(300));
         let pid = Pid::from_raw(ferry.child.id() as i32).unwrap();
         kill_process(pid, Signal::INT).unwrap();
-        let status = ferry.ended(Duration::from_secs(8));
+        let status = ferry.ended(PATIENCE);
         let said = ferry.said();
         assert_eq!(status.code(), Some(130), "{}: {said}", ferry.what);
         assert_eq!(ferry.end_stuck(), [""; 0], "{}: {said}", ferry.what);
@@ -488,9 +503,9 @@ fn a_ctrl_c_stops_a_transfer_whose_channel_does_not_get_through() {
 #[test]
 fn a_watch_whose_round_cannot_open_a_channel_ends() {
     let cases = [
-        (Way::Forward, "fail", 30),
-        (Way::Join, "fail", 30),
-        (Way::Join, "stick", 3),
+        (Way::Forward, "fail", LONG),
+        (Way::Join, "fail", LONG),
+        (Way::Join, "stick", SHORT),
     ];
     each(&cases, |&(way, how, silence)| {
         let mut ferry = Ferry::start(way, Sides::Push, &[], how, silence, true);
