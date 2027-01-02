@@ -194,7 +194,7 @@ pub(super) fn read_manifest(
                 full: profile::State::ToStat,
             },
             |comparison: Comparison| {
-                let (path, entries, last, ownership, prepared) = match comparison {
+                let (path, entries, last, ownership, let_in, prepared) = match comparison {
                     Comparison::Unlistable(path) => {
                         return Event::Unlistable {
                             path,
@@ -206,11 +206,11 @@ pub(super) fn read_manifest(
                         entries,
                         last,
                         ownership,
+                        let_in,
                         prepared,
-                    } => (path, entries, last, ownership, prepared),
+                    } => (path, entries, last, ownership, let_in, prepared),
                 };
                 let directory = prepared.directory.as_ref().ok().cloned().flatten();
-                let let_in = prepared.let_in;
                 let refused = prepared.refused;
                 let unreadable = prepared.unreadable;
                 let mut verdicts =
@@ -640,7 +640,7 @@ fn for_the_stats(
     entries: Vec<Entry>,
     last: bool,
     ownership: Arc<Ownership>,
-    prepared: Prepared,
+    mut prepared: Prepared,
     applying: &Applying,
 ) -> Comparison {
     if path.is_empty()
@@ -648,19 +648,21 @@ fn for_the_stats(
     {
         hold_root(directory, applying);
     }
-    if let Some(mode) = prepared.let_in {
+    let let_in = prepared.let_in.is_some();
+    if let Some(let_in) = prepared.let_in.take() {
         applying
             .state
             .let_in
             .lock()
             .expect("not poisoned")
-            .insert(path.clone(), mode);
+            .insert(path.clone(), let_in);
     }
     Comparison::Batch {
         path,
         entries,
         last,
         ownership,
+        let_in,
         prepared,
     }
 }
@@ -709,6 +711,8 @@ enum Comparison {
         /// The directory's last batch.
         last: bool,
         ownership: Arc<Ownership>,
+        /// Its permissions were changed to work in it, with this batch.
+        let_in: bool,
         prepared: Prepared,
     },
     Unlistable(Vec<u8>),
@@ -845,7 +849,7 @@ struct HeldPart {
     unopened: Option<String>,
     present: Vec<bool>,
     replacing: Vec<Replacing>,
-    let_in: Option<u32>,
+    let_in: bool,
 }
 
 impl Holding {
@@ -1095,9 +1099,9 @@ pub(super) struct Compared {
     /// extras: files are written in it without a name, so not under a
     /// temporary one, beside the extras deleted.
     pub(super) unnamed: bool,
-    /// Its permissions were changed to work in it, from these: they are set
-    /// again when it is finished, or given back if it is not.
-    pub(super) let_in: Option<u32>,
+    /// Its permissions were changed to work in it: they are set again when it
+    /// is finished, or given back if it is not.
+    pub(super) let_in: bool,
     /// It is the Source's root, which the comparison did not go into.
     pub(super) refused: bool,
 }
@@ -1135,7 +1139,7 @@ mod tests {
                 protected: false,
             }],
             unnamed: last,
-            let_in: (first == 1).then_some(0o700),
+            let_in: first == 1,
             refused: false,
         }
     }
@@ -1241,7 +1245,7 @@ mod tests {
                 shown[0],
                 "d [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] last false verdicts 10 failures \
                  [(1, \"could not\")] present 10 replacing \
-                 [Replacing { id: 1, deleted: [([102], true)], protected: false }] unnamed true let_in Some(448) \
+                 [Replacing { id: 1, deleted: [([102], true)], protected: false }] unnamed true let_in true \
                  extras Some(Some(1)) unreadable [[117]] kept [[107]] opened true \
                  announced Some((0, true))",
                 "{held}"
@@ -1252,7 +1256,7 @@ mod tests {
             for later in &shown[1..4] {
                 assert!(later.contains("last false"), "{later}");
                 assert!(later.contains("extras None"), "{later}");
-                assert!(later.contains("let_in None"), "{later}");
+                assert!(later.contains("let_in false"), "{later}");
             }
             assert!(shown[4].starts_with("d [41,"), "{}", shown[4]);
             assert!(shown[4].contains("last true"), "{}", shown[4]);
