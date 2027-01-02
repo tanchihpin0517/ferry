@@ -850,20 +850,25 @@ mod tests {
         ] {
             wanted.push((make(&format!("{mode:o}"), mode), private));
         }
-        for (path, private) in wanted {
-            by_each_shell(
-                "",
-                &format!(
-                    "if ferry_private '{}'; then say x yes; else say x no; fi\n",
+        let asked: String = wanted
+            .iter()
+            .map(|(path, _)| {
+                format!(
+                    "if ferry_private '{0}'; then say x '{0} yes'; else say x '{0} no'; fi\n",
                     path.display()
-                ),
-                |shell, _, lines, said| {
-                    let what = format!("{shell}: {}", path.display());
-                    assert_eq!(said, "", "{what}");
-                    assert_eq!(lines, [if private { "yes" } else { "no" }], "{what}");
-                },
-            );
-        }
+                )
+            })
+            .collect();
+        let answers: Vec<String> = wanted
+            .iter()
+            .map(|(path, private)| {
+                format!("{} {}", path.display(), if *private { "yes" } else { "no" })
+            })
+            .collect();
+        by_each_shell("", &asked, |shell, _, lines, said| {
+            assert_eq!(said, "", "{shell}");
+            assert_eq!(lines, answers, "{shell}");
+        });
     }
 
     /// What names the watched file is made anew each time, never written

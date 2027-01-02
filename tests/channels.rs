@@ -287,11 +287,22 @@ impl Ferry {
     }
 }
 
-/// Runs `check` on each of `cases`, each in a thread of its own.
+/// Runs `check` on each of `cases`, two at once for each processor there is:
+/// each is a transfer, of ten processes or more, which has only so long to
+/// end, and all of them at once, on a machine of few processors, take one
+/// another's time.
 fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for case in cases {
-            scope.spawn(|| check(case));
+        for _ in 0..cases.len().min(2 * processors) {
+            scope.spawn(|| {
+                while let Some(case) =
+                    cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    check(case);
+                }
+            });
         }
     });
 }
