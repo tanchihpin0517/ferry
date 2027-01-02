@@ -176,7 +176,8 @@ impl Transport {
         };
         let node = under.open(New::Host, host)?;
         let link = node.open(New::Plain, &format!("the link to {host}"))?;
-        let ssh = Ssh::new(host, ssh::configured(host, node.scope())?)?;
+        let configured = ssh::configured(host, node.scope())?;
+        let ssh = Ssh::new(host, configured, node.scope())?;
         let holder = log_in(&ssh, node.scope())?;
         Ok(Self::Ssh(Held {
             ssh,
