@@ -877,7 +877,7 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         // All the host has: no `curl`.
         for tool in [
-            "sh", "cat", "chmod", "cut", "find", "head", "ls", "mkdir", "mv", "printf", "rm",
+            "sh", "cat", "chmod", "cut", "find", "head", "id", "ls", "mkdir", "mv", "printf", "rm",
             "rmdir", "sleep", "tail", "touch", "tr", "wc",
         ] {
             let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
