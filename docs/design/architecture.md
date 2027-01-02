@@ -637,8 +637,11 @@ runs on the host.
   bytes on macOS. No setting turns this off: a ControlMaster of your own is
   found without one. Every `ssh` Ferry runs also gets `RemoteCommand=none`,
   `ClearAllForwardings=yes`, `PermitLocalCommand=no`, and `ForwardX11=no`,
-  as its sessions run their own commands and need no forwarding, and
-  `ConnectTimeout=10` unless `ssh -G` shows one of yours.
+  as its sessions run their own commands and need no forwarding;
+  `Compression=no`, as Ferry compresses what it sends itself, on many
+  cores, and `ssh` would do it again on one; and
+  `ConnectTimeout=10` unless `ssh -G` shows one of yours. A master of your
+  own that is up already keeps the compression it has.
 - **What goes through the master never logs in by itself.** Where the
   master is gone, or refuses a session, as `sshd` does past its
   `MaxSessions`, `ssh` would connect anew, with a key, or asking for a

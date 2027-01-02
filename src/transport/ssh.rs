@@ -53,12 +53,14 @@ pub struct Configured {
 /// Options for every `ssh` Ferry runs, whatever the configuration says:
 /// Ferry's sessions run their own command, and need no forwarding, which a
 /// `RemoteCommand` would refuse, and a forward would bind again for each of
-/// Ferry's masters, and hold for as long as they last.
-const SESSION_OPTIONS: [&str; 4] = [
+/// Ferry's masters, and hold for as long as they last. And Ferry compresses
+/// what it sends itself, on many cores: `ssh` would again, on one.
+const SESSION_OPTIONS: [&str; 5] = [
     "RemoteCommand=none",
     "ClearAllForwardings=yes",
     "PermitLocalCommand=no",
     "ForwardX11=no",
+    "Compression=no",
 ];
 
 /// Options for every `ssh` that goes through the master, so that it never
@@ -445,16 +447,17 @@ mod tests {
         assert!(!has(&to_host(configured)));
     }
 
-    /// With the options Ferry gives, `ssh` itself reads no `RemoteCommand`
-    /// and no forward from a configuration that sets them; where there is
-    /// an `ssh` to ask.
+    /// With the options Ferry gives, `ssh` itself reads no `RemoteCommand`,
+    /// no forward and no compression from a configuration that sets them;
+    /// where there is an `ssh` to ask.
     #[test]
     fn ssh_itself_takes_the_options_over_the_configuration() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
         fs::write(
             &config,
-            "Host *\n  RemoteCommand tmux new -A\n  LocalForward 127.0.0.1:65001 127.0.0.1:22\n",
+            "Host *\n  RemoteCommand tmux new -A\n  LocalForward 127.0.0.1:65001 127.0.0.1:22\n  \
+             Compression yes\n",
         )
         .unwrap();
         let mut arguments = vec!["-F".to_owned(), config.to_string_lossy().into_owned()];
@@ -473,10 +476,9 @@ mod tests {
             !read.lines().any(|line| line.starts_with("remotecommand ")),
             "{read}"
         );
-        assert!(
-            read.lines().any(|line| line == "clearallforwardings yes"),
-            "{read}"
-        );
+        for option in ["clearallforwardings yes", "compression no"] {
+            assert!(read.lines().any(|line| line == option), "{read}");
+        }
     }
 
     /// `FERRY_SSH` is split into words as a shell would, quotes keeping a
