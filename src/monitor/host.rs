@@ -19,13 +19,16 @@
 //! running, can write to it; and its standard error as its lifeline, which
 //! breaks once the monitor is gone, however it went.
 //!
-//! What to do is the core's to say; see [`crate::monitor`]. Once the link is
+//! What to do is the core's to say; see [`crate::monitor`]. It has each
+//! thing as a scope before that is started, so that a stop, or the link
+//! lost, whenever it comes, misses nothing that was; once told to stop, or
+//! once the link is lost, nothing more is started. Once the link is
 //! lost, as when nothing came on it for the silence, or it ended, or the
 //! client was gone before it ever followed, which closes the first session's
 //! output, the monitor sends what it started SIGTERM, gives it the grace,
 //! kills what is left, and ends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
@@ -69,10 +72,24 @@ enum Event {
     Stop,
     /// The client asked how what the monitor started looks from outside.
     Look,
+    /// The client heard nothing of `id` on the connection to start it on,
+    /// which ended.
+    Unanswered(u32),
     /// The link is lost.
     Lost(Lost),
-    /// Something was started, as `id`.
-    Launched { id: u32, child: Handle },
+    /// Something is to be started, as `id`: once the core has it, its scope
+    /// goes to `go`; or why it is not to be, as once the monitor was told to
+    /// stop.
+    Launching {
+        id: u32,
+        go: Sender<Result<ScopeId, &'static str>>,
+    },
+    /// It was started.
+    Launched { scope: ScopeId, child: Handle },
+    /// It could not be.
+    NotLaunched(ScopeId),
+    /// It ended, and the client was told how.
+    Told(ScopeId),
     /// The client's first connection went wrong, before it followed.
     Failed(anyhow::Error),
 }
@@ -262,6 +279,7 @@ fn take(
                     let event = match packet.decode::<Monitor>() {
                         Ok(Monitor::Stop) => Event::Stop,
                         Ok(Monitor::Look) => Event::Look,
+                        Ok(Monitor::Unanswered { id }) => Event::Unanswered(id),
                         Ok(Monitor::Beat) => {
                             crate::inject::beat("host heard");
                             Event::Heard
@@ -286,6 +304,18 @@ fn take(
                 bail!("asked to start something before being followed");
             }
             let mut command = command(&what)?;
+            let not_started = |reason: String| tell(shared, &Monitor::NotStarted { id, reason });
+            // The core has it before it is started: whatever it hears of
+            // next, as a stop, is for this too.
+            let (go, going) = crossbeam_channel::bounded(1);
+            let _ = events.send(Event::Launching { id, go });
+            let scope = match going.recv().unwrap_or(Err(STOPPED)) {
+                Ok(scope) => scope,
+                Err(why) => {
+                    not_started(why.to_owned());
+                    return Ok(());
+                }
+            };
             // What is run to its end says on standard error why it failed, as
             // `sudo` of a password, for the client to show; a server's own
             // goes where the monitor's does. Either way, its standard error
@@ -307,18 +337,14 @@ fn take(
             let (child, lifeline, held) = match spawned {
                 Ok(spawned) => spawned,
                 Err(error) => {
-                    tell(
-                        shared,
-                        &Monitor::NotStarted {
-                            id,
-                            reason: error.to_string(),
-                        },
-                    );
+                    let _ = events.send(Event::NotLaunched(scope));
+                    not_started(error.to_string());
                     return Ok(());
                 }
             };
+            crate::inject::stall_if("launched");
             let _ = events.send(Event::Launched {
-                id,
+                scope,
                 child: child.handle(),
             });
             let shared = Arc::clone(shared);
@@ -358,10 +384,41 @@ fn take(
                         said,
                     },
                 );
+                let _ = events.send(Event::Told(scope));
             });
             Ok(())
         }
         other => bail!("expected to be followed, or asked to start something, got {other:?}"),
+    }
+}
+
+/// Why nothing is started once the monitor was told to stop.
+const STOPPED: &str = "stopped, as asked";
+
+/// Why what the client could not ask for is not started.
+const UNASKED: &str = "its connection ended before it was asked for";
+
+/// What the monitor started, or is starting, as the client names it, until
+/// the client is told how it ended.
+struct Started {
+    id: u32,
+    /// Once it is started, until it ends.
+    child: Option<Handle>,
+    /// The signal it is to be sent once it is, the core having said so
+    /// before.
+    due: Option<Signal>,
+}
+
+impl Started {
+    /// Sends it `signal`, or once it is started.
+    fn signal(&mut self, signal: Signal) {
+        match &self.child {
+            None => self.due = Some(signal),
+            Some(child) => child.signal(match signal {
+                Signal::Term => child::Signal::Term,
+                Signal::Kill => child::Signal::Kill,
+            }),
+        }
     }
 }
 
@@ -373,117 +430,200 @@ fn drive(
     children: &Receiver<(u32, child::Event)>,
     shared: &Arc<Shared>,
 ) -> Result<()> {
-    let mut core = Core::host(timing, Instant::now());
-    // What was started, by scope and by process ID.
-    let mut launched: HashMap<ScopeId, (u32, Handle)> = HashMap::new();
-    let mut scopes: HashMap<u32, ScopeId> = HashMap::new();
-    let mut beating = false;
+    let mut driver = Driver {
+        core: Core::host(timing, Instant::now()),
+        timing,
+        shared,
+        launched: HashMap::new(),
+        scopes: HashMap::new(),
+        early: HashMap::new(),
+        refused: HashSet::new(),
+        beating: false,
+    };
     loop {
-        let timeout = core.next().map_or(Duration::from_secs(3600), |next| {
-            next.saturating_duration_since(Instant::now())
-        });
+        let timeout = driver
+            .core
+            .next()
+            .map_or(Duration::from_secs(3600), |next| {
+                next.saturating_duration_since(Instant::now())
+            });
         crossbeam_channel::select! {
-            recv(events) -> event => {
-                let now = Instant::now();
-                match event {
-                    Ok(Event::Followed) => {
-                        core.phase(ROOT, Phase::Linked, now);
-                        if !beating {
-                            beating = true;
-                            beat(timing, shared);
-                        }
-                    }
-                    Ok(Event::Heard) => core.heard(ROOT, now),
-                    Ok(Event::Carried(at)) => core.heard(ROOT, at),
-                    Ok(Event::Stop) => {
-                        core.heard(ROOT, now);
-                        core.stop(now);
-                    }
-                    Ok(Event::Look) => {
-                        core.heard(ROOT, now);
-                        for (id, child) in launched.values() {
-                            let outside = super::look::outside(child.id());
-                            tell(shared, &Monitor::Looked { id: *id, outside });
-                        }
-                    }
-                    Ok(Event::Lost(how)) => core.lose(ROOT, how, now),
-                    Ok(Event::Launched { id, child }) => {
-                        let pid = child.id();
-                        let scope = core.open(
-                            ROOT,
-                            New::Process {
-                                pid,
-                                role: Role::Worker,
-                            },
-                            now,
-                        );
-                        scopes.insert(pid, scope);
-                        launched.insert(scope, (id, child));
-                    }
-                    Ok(Event::Failed(error)) => return Err(error),
-                    Err(_) => core.lose(ROOT, Lost::Ended, now),
-                }
-            },
+            recv(events) -> event => driver.hear(event.unwrap_or(Event::Lost(Lost::Ended)))?,
             recv(children) -> told => {
-                let now = Instant::now();
-                if let Ok((pid, event)) = told
-                    && let Some(&scope) = scopes.get(&pid)
-                {
-                    match event {
-                        child::Event::Paused => core.paused(scope),
-                        child::Event::Resumed => core.resumed(scope),
-                        child::Event::Exited(_) => {
-                            core.exited(scope, now);
-                            // Nothing more is seen of it, nor sent it, nor
-                            // kept, as a watch starts servers round after
-                            // round.
-                            launched.remove(&scope);
-                            scopes.remove(&pid);
-                            core.let_go(scope);
-                        }
-                    }
+                if let Ok((pid, event)) = told {
+                    driver.child(pid, event);
                 }
             },
             default(timeout) => {},
         }
-        core.tick(Instant::now());
-        let id = |scope: &ScopeId| launched.get(scope).map(|(id, _)| *id);
-        for action in core.take() {
-            match action {
-                Action::Signal(scope, signal) => {
-                    if let Some((_, child)) = launched.get(&scope) {
-                        child.signal(match signal {
-                            Signal::Term => child::Signal::Term,
-                            Signal::Kill => child::Signal::Kill,
-                        });
-                    }
+        driver.core.tick(Instant::now());
+        for action in driver.core.take() {
+            driver.act(action);
+        }
+    }
+}
+
+/// The thread that drives the core, and what it keeps of what was started.
+struct Driver<'a> {
+    core: Core,
+    timing: Timing,
+    shared: &'a Arc<Shared>,
+    /// What was started, or is being, by its scope.
+    launched: HashMap<ScopeId, Started>,
+    /// The scope of each that runs, by its process ID.
+    scopes: HashMap<u32, ScopeId>,
+    /// What one did before it was known by its process ID.
+    early: HashMap<u32, Vec<child::Event>>,
+    /// What the client was told is not started, though what its connection
+    /// brought may yet ask for it.
+    refused: HashSet<u32>,
+    beating: bool,
+}
+
+impl Driver<'_> {
+    /// Takes what a thread heard; fails with why the client never followed.
+    fn hear(&mut self, event: Event) -> Result<()> {
+        let now = Instant::now();
+        match event {
+            Event::Followed => {
+                self.core.phase(ROOT, Phase::Linked, now);
+                if !self.beating {
+                    self.beating = true;
+                    beat(self.timing, self.shared);
                 }
-                // What waits for the link, or for connections, stops.
-                Action::End(ROOT, _) => shared.scope.end("the link to the client was lost"),
-                Action::Note(Note::Paused(scope)) => {
-                    if let Some(id) = id(&scope) {
-                        tell(shared, &Monitor::Paused { id });
-                    }
-                }
-                Action::Note(Note::Resumed(scope)) => {
-                    if let Some(id) = id(&scope) {
-                        tell(shared, &Monitor::Resumed { id });
-                    }
-                }
-                Action::Note(Note::Awaiting(scopes)) => {
-                    let ids = scopes.iter().filter_map(id).collect();
-                    tell(shared, &Monitor::Awaiting { ids });
-                }
-                // The socket it listened on goes, as on a signal.
-                Action::Over(_) => interrupt::stop(0),
-                // A host's monitor goes in no rounds.
-                Action::End(..)
-                | Action::RoundOver(_)
-                | Action::Close(_)
-                | Action::SendStop(_)
-                | Action::Ask(_)
-                | Action::Note(Note::Stopping { .. } | Note::Abandoned(_)) => {}
             }
+            Event::Heard => self.core.heard(ROOT, now),
+            Event::Carried(at) => self.core.heard(ROOT, at),
+            Event::Stop => {
+                self.core.heard(ROOT, now);
+                self.core.stop(now);
+            }
+            Event::Look => {
+                self.core.heard(ROOT, now);
+                for Started { id, child, .. } in self.launched.values() {
+                    if let Some(child) = child {
+                        let outside = super::look::outside(child.id());
+                        tell(self.shared, &Monitor::Looked { id: *id, outside });
+                    }
+                }
+            }
+            Event::Unanswered(id) => {
+                self.core.heard(ROOT, now);
+                if !self.launched.values().any(|started| started.id == id) {
+                    self.refused.insert(id);
+                    let reason = UNASKED.to_owned();
+                    tell(self.shared, &Monitor::NotStarted { id, reason });
+                }
+            }
+            Event::Lost(how) => self.core.lose(ROOT, how, now),
+            Event::Launching { id, go } => {
+                let _ = go.send(self.launching(id, now));
+            }
+            Event::Launched { scope, child } => {
+                let pid = child.id();
+                self.scopes.insert(pid, scope);
+                if let Some(started) = self.launched.get_mut(&scope) {
+                    started.child = Some(child);
+                    if let Some(signal) = started.due.take() {
+                        started.signal(signal);
+                    }
+                }
+                for event in self.early.remove(&pid).unwrap_or_default() {
+                    self.child(pid, event);
+                }
+            }
+            Event::NotLaunched(scope) => {
+                self.core.exited(scope, now);
+                self.core.let_go(scope);
+                self.launched.remove(&scope);
+            }
+            Event::Told(scope) => {
+                self.launched.remove(&scope);
+            }
+            Event::Failed(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// Has the core have `id`, which is to be started, as a scope: that, or
+    /// why it is not to be.
+    fn launching(&mut self, id: u32, now: Instant) -> Result<ScopeId, &'static str> {
+        if self.refused.remove(&id) {
+            return Err(UNASKED);
+        }
+        let new = New::Process {
+            pid: 0,
+            role: Role::Worker,
+        };
+        let scope = self.core.open(ROOT, new, now);
+        // Ended as it was opened: it would only be started to be stopped.
+        if self.core.ending(scope).is_some() {
+            self.core.exited(scope, now);
+            self.core.let_go(scope);
+            return Err(STOPPED);
+        }
+        let (child, due) = (None, None);
+        self.launched.insert(scope, Started { id, child, due });
+        Ok(scope)
+    }
+
+    /// What the process `pid`, which the monitor started, did.
+    fn child(&mut self, pid: u32, event: child::Event) {
+        let Some(&scope) = self.scopes.get(&pid) else {
+            self.early.entry(pid).or_default().push(event);
+            return;
+        };
+        match event {
+            child::Event::Paused => self.core.paused(scope),
+            child::Event::Resumed => self.core.resumed(scope),
+            child::Event::Exited(_) => {
+                self.core.exited(scope, Instant::now());
+                // Nothing more is seen of it, nor sent it, nor kept, once
+                // the client is told, as a watch starts servers round after
+                // round.
+                if let Some(started) = self.launched.get_mut(&scope) {
+                    started.child = None;
+                }
+                self.scopes.remove(&pid);
+                self.core.let_go(scope);
+            }
+        }
+    }
+
+    /// Does what the core said.
+    fn act(&mut self, action: Action) {
+        let id = |scope: &ScopeId| self.launched.get(scope).map(|started| started.id);
+        match action {
+            Action::Signal(scope, signal) => {
+                if let Some(started) = self.launched.get_mut(&scope) {
+                    started.signal(signal);
+                }
+            }
+            // What waits for the link, or for connections, stops.
+            Action::End(ROOT, _) => self.shared.scope.end("the link to the client was lost"),
+            Action::Note(Note::Paused(scope)) => {
+                if let Some(id) = id(&scope) {
+                    tell(self.shared, &Monitor::Paused { id });
+                }
+            }
+            Action::Note(Note::Resumed(scope)) => {
+                if let Some(id) = id(&scope) {
+                    tell(self.shared, &Monitor::Resumed { id });
+                }
+            }
+            Action::Note(Note::Awaiting(scopes)) => {
+                let ids = scopes.iter().filter_map(id).collect();
+                tell(self.shared, &Monitor::Awaiting { ids });
+            }
+            // The socket it listened on goes, as on a signal.
+            Action::Over(_) => interrupt::stop(0),
+            // A host's monitor goes in no rounds.
+            Action::End(..)
+            | Action::RoundOver(_)
+            | Action::Close(_)
+            | Action::SendStop(_)
+            | Action::Ask(_)
+            | Action::Note(Note::Stopping { .. } | Note::Abandoned(_)) => {}
         }
     }
 }

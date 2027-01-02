@@ -32,7 +32,10 @@
 //!   starts, as one held up would; `follow`, each of the client's that read what a server
 //!   says, which is heard late then; `signals`, the thread that takes them,
 //!   so that a signal waits meanwhile; `signal-taken`, the same thread once
-//!   it has taken a signal, before it does anything about it.
+//!   it has taken a signal, before it does anything about it; `launched`, a
+//!   host's monitor once it has started something, before its core is told;
+//!   `opened-session`, `opened-channel`, `opened-stream` and `opened-server`, the client once
+//!   it has started a process for that, before its monitor is told.
 //! - `FERRY_TEST_STREAMS=<count>`: how many streams the client makes
 //!   between the two servers, 1 to 8, rather than 1.
 //! - `FERRY_TEST_CUT_STREAM=<index>`: the client cuts that stream short as

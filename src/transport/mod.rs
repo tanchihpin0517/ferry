@@ -573,6 +573,11 @@ fn carried(
         Some(under.told()),
     )
     .with_context(|| format!("start {:?}", command.get_program()))?;
+    crate::inject::stall_if(match role {
+        Role::Carrier => "opened-session",
+        Role::Channel | Role::Stream { .. } => "opened-channel",
+        Role::Worker => "opened-server",
+    });
     let carrier = under.process(&child, role, name)?;
     Ok((Wire::carried(child, carrier.scope())?, carrier))
 }
@@ -1179,8 +1184,7 @@ impl Program {
     }
 
     /// As [`Program::wait`], of one whose connection ended: a monitor that
-    /// does not say how it ended within the silence never will, as where the
-    /// connection ended before the monitor was asked to start it.
+    /// does not say how it ended within the silence never will.
     fn ended_soon(&mut self) -> Result<ExitStatus> {
         match self {
             Self::Child(child) => Ok(child.wait()),
@@ -1279,7 +1283,14 @@ impl ControlConnection {
             .context("the connection is past its handshake")?;
         let place = &self.place;
         let skipped = |before: &[u8]| say_skipped(place, before);
-        let welcome = match handshake::client_handshake(wire, hello.clone(), skipped) {
+        let answered = handshake::client_handshake(wire, hello.clone(), skipped);
+        // Whether the server was started at all is not known then.
+        if answered.is_err()
+            && let Program::Launched { launched, .. } = &self.program
+        {
+            launched.unanswered();
+        }
+        let welcome = match answered {
             Err(error) if error.is::<handshake::Closed>() => {
                 return match self.program.ended_soon() {
                     Ok(status) => bail!("the server did not start ({status})"),

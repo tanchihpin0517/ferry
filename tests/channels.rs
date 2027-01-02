@@ -103,7 +103,9 @@ fn program(path: &Path, text: &str) {
 /// spaces, or, once the file `bad` is there, every one from then on, do not
 /// open: with `FAKE_HOW=fail`, `ssh` says so, and ends, as it does where
 /// `sshd` refuses one; with `stick`, it waits for ever, as one that logs in
-/// again and asks for a password would.
+/// again and asks for a password would; and with `lose`, or `lose-late`, it
+/// gets through, and ends, at once or a second later, before what the client
+/// writes on it reaches the host, as a connection cut then would.
 ///
 /// The shell itself makes `channel.N`, which fails where it is there: of two
 /// at once, `mkdir` tells both that they made it, where it is uutils', up to
@@ -112,7 +114,10 @@ fn fake_ssh(temp: &Path) -> PathBuf {
     let path = temp.join("fake-ssh");
     // `--join`, as the script of a joining process is written: see
     // `remote::shell::sh_command`.
-    let join: String = "--join".bytes().map(|b| format!("\\{b:03o}")).collect();
+    let octal = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("\\{b:03o}")).collect() };
+    let join = octal(b"--join");
+    let mut mark = Vec::new();
+    ferry::transport::start::write(&mut mark).unwrap();
     program(
         &path,
         &format!(
@@ -129,12 +134,15 @@ fn fake_ssh(temp: &Path) -> PathBuf {
              if [ -e \"{temp}/bad\" ]; then bad=1; fi\n\
              if [ -n \"$bad\" ]; then\n\
              if [ \"$FAKE_HOW\" = stick ]; then echo $$ >> \"{temp}/stuck\"; exec sleep 1000; fi\n\
+             case \"$FAKE_HOW\" in lose*) printf '{mark}'; \
+             [ \"$FAKE_HOW\" = lose ] || sleep 1; exit 255 ;; esac\n\
              echo \"channel $n: open failed: as a test asked\" >&2\nexit 255\n\
              fi\nfi\n\
              if [ -n \"$w\" ]; then exec {ferry} relay \"$w\"; fi\n\
              exec sh -c \"$1\"\n",
             temp = temp.display(),
             ferry = env!("CARGO_BIN_EXE_ferry"),
+            mark = octal(&mark),
         ),
     );
     path
@@ -162,7 +170,8 @@ impl Ferry {
         Self::start_with(way, sides, bad, "fail", LONG, watch, &late)
     }
 
-    /// As [`Ferry::start`], with `environment` set.
+    /// As [`Ferry::start`], with `environment` set; given `FAKE_SUDO`, with
+    /// `--remote-sudo`, through a `sudo` that runs what it is given.
     fn start_with(
         way: Way,
         sides: Sides,
@@ -184,11 +193,23 @@ impl Ferry {
             Sides::Pull => (format!("host:{from}"), to.to_string()),
             Sides::Between => (format!("host:{from}"), format!("other:{to}")),
         };
+        let sudo = environment.iter().any(|(name, _)| *name == "FAKE_SUDO");
+        fs::create_dir(path.join("bin")).unwrap();
+        if sudo {
+            program(
+                &path.join("bin/sudo"),
+                "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+            );
+        }
+        let mut found = vec![path.join("bin")];
+        found.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
         let mut command = Command::new(env!("CARGO_BIN_EXE_ferry"));
         command
+            .env("PATH", std::env::join_paths(found).unwrap())
             .args(["copy", "--no-ui", "--remote-ferry"])
             .arg(env!("CARGO_BIN_EXE_ferry"))
             .args((way == Way::Join).then_some("--remote-join"))
+            .args(sudo.then_some("--remote-sudo"))
             .args(watch.then_some(["--watch", "0"]).into_iter().flatten())
             .args([&from, &to])
             .env("FERRY_SSH", fake_ssh(path))
@@ -469,6 +490,50 @@ fn a_stream_that_opens_to_neither_host_fails_the_transfer() {
         let mut ferry = Ferry::start(way, Sides::Between, &[5, 6], "fail", LONG, false);
         let status = ferry.ended(PATIENCE);
         assert_eq!(status.code(), Some(1), "{}: {}", ferry.what, ferry.said());
+    });
+}
+
+/// A server's control connection lost once it got through, before the
+/// monitor there was asked on it to start the server, fails the transfer at
+/// once: the monitor, asked, says that it did not start it, where the client
+/// waited for it to say how it ended, for the silence, or for ever.
+#[test]
+fn a_connection_lost_before_its_server_is_asked_for_fails_the_transfer() {
+    let mut cases = Vec::new();
+    for how in ["lose", "lose-late"] {
+        for way in WAYS {
+            for sides in SIDES {
+                let links = sides.links();
+                cases.extend((links + 1..=2 * links).map(|n| (how, way, sides, n)));
+            }
+        }
+    }
+    each(&cases, |&(how, way, sides, n)| {
+        let mut ferry = Ferry::start(way, sides, &[n], how, LONG, false);
+        let status = ferry.ended(PATIENCE);
+        let said = ferry.said();
+        assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
+    });
+}
+
+/// So does the connection `sudo` is checked on, with `--remote-sudo`, lost
+/// so.
+#[test]
+fn a_connection_lost_before_sudo_is_checked_fails_the_transfer() {
+    each(&["lose", "lose-late"], |&how| {
+        let sudo = [("FAKE_SUDO", "1")];
+        let mut ferry = Ferry::start_with(Way::Forward, Sides::Push, &[2], how, LONG, false, &sudo);
+        let status = ferry.ended(PATIENCE);
+        let said = ferry.said();
+        assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
+        let last = said.lines().last().unwrap_or_default();
+        // Lost before the asking was written, or after.
+        let why = ["sudo", "ask the monitor on host to start"];
+        assert!(
+            why.iter().any(|why| last.contains(why)),
+            "{}: {said}",
+            ferry.what
+        );
     });
 }
 

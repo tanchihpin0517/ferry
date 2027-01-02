@@ -263,6 +263,7 @@ fn channel(
         Some(worker.told()),
     )
     .with_context(|| format!("start {:?}", command.get_program()))?;
+    crate::inject::stall_if("opened-stream");
     let node = worker.process(&child, role, name)?;
     Ok((child, node))
 }

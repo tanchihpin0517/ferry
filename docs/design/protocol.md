@@ -481,7 +481,7 @@ messages on control and the reports are [packets](#messages).
 
 | Number | Pipe | Direction | Carries | Window |
 |---|---|---|---|---|
-| 0 | control | both | `Beat`, `Ping` and `Pong`, `Stop`, `Look` and `Looked`, `Ended`, `NotStarted`, `Paused`, `Resumed`, `Awaiting` | none |
+| 0 | control | both | `Beat`, `Ping` and `Pong`, `Stop`, `Look` and `Looked`, `Ended`, `NotStarted`, `Unanswered`, `Paused`, `Resumed`, `Awaiting` | none |
 
 **A control connection**
 
@@ -658,7 +658,8 @@ goes in the answers, a server's on its control pipe as a report.
 | `Follow { compress }` | client → monitor, first | the connection is the link, its pipe compressed at `compress`, if any |
 | `Launch { id, what }` | client → monitor, first | start `what` with the connection as its input and output: `Server { sudo, port }`, `SudoCheck { asks }` or `Fixture { arguments }` |
 | `Ended { id, code, signal, said }` | monitor → client | how `id` ended, and, for what runs to its end, what it said on standard error |
-| `NotStarted { id, reason }` | monitor → client | `id` could not be started |
+| `NotStarted { id, reason }` | monitor → client | `id` was not started, and will not be: it could not be, or the monitor was told to stop first, or its connection ended first |
+| `Unanswered { id }` | client → monitor | the connection for `id` ended before it answered: if `id` is not started, it is not to be, and the monitor says so |
 | `Beat` | both | the far end is there, every 5 seconds |
 | `Ping { id }`, `Pong { id }` | client → monitor, back | the round trip |
 | `Stop` | client → monitor | stop what it started |

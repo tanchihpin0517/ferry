@@ -938,6 +938,16 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   listener, or a process, is in one, and returns once what it waits for
   comes, or its scope ends, as a host's does once it is lost: so nothing
   waits on a host after it is gone, and no wait keeps a time of its own.
+- **What a host's monitor starts is in the tree before it runs.** It is
+  asked of the core first, and started only then: so a stop, or a lost
+  connection, finds it there whenever it comes, before it is started, as
+  it is, or after, and ends it like the rest. Once told to stop, or its
+  link gone, a host's monitor starts nothing more, and says so. And where
+  the connection for a server ends before the server answered, the client
+  cannot know whether the host was asked for it at all: it says so on the
+  link, and the host's monitor answers how it ended, or that it is not
+  started, and then never starts it. So whatever the client waits for on a
+  host, the host answers for.
 - **A watch goes in rounds.** On the client, a watch's root is the
   transfer still, but once each of a round's servers is done, its end
   known, and what is under it ended, as its streams' carriers, the round

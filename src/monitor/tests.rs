@@ -516,6 +516,47 @@ fn a_scope_opened_under_one_ending_ends_at_once() {
     assert_eq!(core.take(), [Action::Signal(late, Signal::Term)]);
 }
 
+/// As a failure ends the transfer, and a Ctrl-C then stops what is left of
+/// it, what starts only after, as a server on this machine, is told to stop
+/// too.
+#[test]
+fn what_is_opened_after_a_failure_and_a_ctrl_c_is_told_to_stop() {
+    let Client {
+        mut core,
+        local,
+        start,
+        ..
+    } = client();
+    core.failed(local, "it broke".to_owned(), start);
+    let role = Role::Worker;
+    // Before the Ctrl-C, it is waited for, as the rest is.
+    let waited = core.open(local, New::Process { pid: 13, role }, start);
+    assert!(core.take().is_empty());
+    core.interrupt(start + secs(1));
+    assert!(core.take().contains(&Action::Signal(waited, Signal::Term)));
+    let late = core.open(local, New::Process { pid: 14, role }, start + secs(1));
+    assert_eq!(core.take(), [Action::Signal(late, Signal::Term)]);
+}
+
+/// A host cut as its first session was started, and not opened yet: what
+/// carries that is killed as it is opened, as it would have been with it.
+#[test]
+fn what_carries_a_host_already_cut_is_killed_as_it_is_opened() {
+    let start = Instant::now();
+    let mut core = Core::client(TIMING);
+    let host = core.open(ROOT, New::Host, start);
+    let link = core.open(host, New::Plain, start);
+    // Another side has yet to end, so that the transfer is not over.
+    core.open(ROOT, New::Worker, start);
+    core.interrupt(start);
+    assert!(over(&core.take()).is_none());
+    let role = Role::Carrier;
+    let session = core.open(link, New::Process { pid: 13, role }, start);
+    let killed = Action::Signal(session, Signal::Kill);
+    assert!(core.take().contains(&killed));
+    assert!(core.ended(session));
+}
+
 #[test]
 fn pauses_are_said_not_timed_out() {
     let Client {
@@ -624,6 +665,42 @@ fn a_host_monitor_told_to_stop_waits_for_its_workers_and_keeps_its_link() {
     // Once the client closes the link, nothing is left to wait for.
     core.lose(ROOT, Lost::Ended, start + secs(4));
     assert_eq!(over(&core.take()), Some(&Reason::Lost(Lost::Ended)));
+}
+
+/// A stop, or the link lost, whenever it comes, misses nothing that is
+/// started: before it is opened, it ends as it is, so that it is not
+/// started; once it is, it is signalled; once it ended, it is not.
+#[test]
+fn a_host_monitor_ends_what_it_starts_whenever_it_is_told() {
+    let new = New::Process {
+        pid: 0,
+        role: Role::Worker,
+    };
+    let lost = Reason::Lost(Lost::Ended);
+    for (stop, reason) in [(true, Reason::Stopped), (false, lost)] {
+        let (mut core, _, server, check, start) = host();
+        core.phase(ROOT, Phase::Linked, start);
+        let end = |core: &mut Core| match stop {
+            true => core.stop(start),
+            false => core.lose(ROOT, Lost::Ended, start),
+        };
+        core.exited(check, start);
+        end(&mut core);
+        let actions = core.take();
+        assert!(actions.contains(&Action::Signal(server, Signal::Term)));
+        assert!(!actions.contains(&Action::Signal(check, Signal::Term)));
+        let late = core.open(ROOT, new, start);
+        assert_eq!(core.ending(late), Some(&reason));
+        core.exited(late, start);
+        core.let_go(late);
+        // Told again, it does nothing twice.
+        core.take();
+        end(&mut core);
+        assert!(core.take().is_empty());
+        // What is left is all that is waited for.
+        core.exited(server, start);
+        assert_eq!(over(&core.take()).is_some(), !stop);
+    }
 }
 
 #[test]

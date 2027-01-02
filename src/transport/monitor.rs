@@ -85,10 +85,10 @@ type EndedSo = std::result::Result<(ExitStatus, Vec<u8>), String>;
 
 impl SaidState {
     /// What `id` is ended `so`: kept for what waits for it, if anything
-    /// does. Returns the server it is, of which nothing more is said.
+    /// does, as first said. Returns the server it is, of which nothing more is said.
     fn ended(&mut self, id: u32, so: EndedSo) -> Option<Node> {
         if let Some(ended) = self.ended.get_mut(&id) {
-            *ended = Some(so);
+            ended.get_or_insert(so);
         }
         self.workers.remove(&id)
     }
@@ -400,6 +400,8 @@ impl Monitor {
         };
         let mut output = Vec::new();
         let _ = wire.read_to_end(&mut output);
+        // Ended, its connection may never have brought the asking.
+        launched.unanswered();
         let ended = launched.ended(&mut carrier, Some(Timing::wanted().silence));
         // What carries its connection ends as the connection has: waited
         // for, unless the host is lost meanwhile.
@@ -560,6 +562,22 @@ impl Drop for Launched {
 }
 
 impl Launched {
+    /// Its connection ended, or broke, before it answered, or as it ended:
+    /// the monitor says that it was not started, should it not have been,
+    /// where no one would say how it ended.
+    pub(super) fn unanswered(&self) {
+        let following = self.monitor.following.lock().expect("not poisoned");
+        let Some(writing) = following.as_ref().map(|link| Arc::clone(&link.writing)) else {
+            return;
+        };
+        drop(following);
+        let mut out = writing.lock().expect("not poisoned");
+        if let Some(out) = out.as_mut() {
+            let _ = protocol::send(out, &Message::Unanswered { id: self.id })
+                .and_then(|()| Ok(out.flush()?));
+        }
+    }
+
     /// Waits until the monitor says how it ended. Should the monitor be
     /// gone first, as when its SSH connection dropped, `carrier`, what
     /// carries its connection, says why. Given `within`, the monitor is to
