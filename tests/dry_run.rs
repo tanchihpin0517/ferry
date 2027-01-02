@@ -555,3 +555,57 @@ fn a_dry_run_fails_and_keeps_what_a_run_does() {
         }
     }
 }
+
+/// What a run would delete of a directory in a file's way, where something
+/// in it stays, is listed however much it is: here, more than 64 MiB of
+/// paths, for a file that is not among the last of its directory's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_directory_in_a_files_way_is_listed_whole() {
+    use std::os::fd::AsFd;
+    const FILES: usize = 20_000;
+    let temp = tempfile::tempdir().unwrap();
+    let (source, destination) = (temp.path().join("source"), temp.path().join("destination"));
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "x").unwrap();
+    for index in 0..10 {
+        fs::write(source.join(format!("z{index}")), "x").unwrap();
+    }
+    // Long paths, rather than many files.
+    let deep = vec!["d".repeat(250); 14].join("/");
+    fs::create_dir_all(destination.join("a").join(&deep)).unwrap();
+    fs::write(destination.join("a/note.keep"), "x").unwrap();
+    fs::write(destination.join("a").join(&deep).join("note.keep"), "x").unwrap();
+    let directory = fs::File::open(destination.join("a").join(&deep)).unwrap();
+    for index in 0..FILES {
+        rustix::fs::openat(
+            directory.as_fd(),
+            format!("{index:05}"),
+            rustix::fs::OFlags::CREATE | rustix::fs::OFlags::WRONLY,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+    }
+    let dry = Command::new(env!("CARGO_BIN_EXE_ferry"))
+        .args([
+            "sync",
+            "-n",
+            "--no-ui",
+            "--exclude=*.keep",
+            "--batch-entries=2",
+        ])
+        .args([&contents(&source), &destination])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(23), "{}", stderr(&dry));
+    let listing = stdout(&dry);
+    let mut deleted = listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("deleting "));
+    for index in 0..FILES {
+        let wanted = format!("a/{deep}/{index:05}");
+        assert_eq!(deleted.next(), Some(&wanted[..]), "{index}");
+    }
+    assert_eq!(deleted.next(), None);
+    assert!(listing.ends_with("z8\nz9\n"));
+}

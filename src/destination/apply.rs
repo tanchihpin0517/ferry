@@ -470,29 +470,17 @@ impl Acting<'_> {
                     for line in said_kept(&state.shown, &path, &kept) {
                         reporter.say(line);
                     }
-                    loop {
-                        let chunk = extras.next_chunk(compare::CHUNK).with_context(|| {
-                            format!(
-                                "list what {} holds",
-                                state.shown.path(&path, true).printable()
-                            )
-                        })?;
-                        if chunk.is_empty() {
-                            break;
-                        }
-                        reporter.listed(
-                            chunk
-                                .into_iter()
-                                .map(|(name, is_directory)| {
-                                    Listed::to_delete(
-                                        state
-                                            .shown
-                                            .path(&manifest::join(&path, &name), is_directory)
-                                            .into_bytes(),
-                                    )
-                                })
-                                .collect(),
-                        );
+                    let all = extras.len();
+                    self.list_deleted(&path, &mut extras, all)?;
+                }
+                Command::ListReplaced {
+                    path,
+                    mut deleted,
+                    listed,
+                } => {
+                    for (before, entry) in listed {
+                        self.list_deleted(&path, &mut deleted, before)?;
+                        reporter.listed(entry.into_iter().collect());
                     }
                 }
                 Command::Say(line) => reporter.say(line),
@@ -510,6 +498,34 @@ impl Acting<'_> {
         }
         if !answers.is_empty() {
             mux.answers(answers)?;
+        }
+        Ok(())
+    }
+
+    /// Lists the next `count` of `extras`, which a run would delete, by their
+    /// paths from the directory at `path`, read back a chunk at a time.
+    fn list_deleted(&self, path: &[u8], extras: &mut Extras, mut count: usize) -> Result<()> {
+        let Applying {
+            state, reporter, ..
+        } = *self.applying;
+        while count > 0 {
+            let chunk = extras
+                .next_chunk(count.min(compare::CHUNK))
+                .with_context(|| {
+                    format!(
+                        "list what {} holds",
+                        state.shown.path(path, true).printable()
+                    )
+                })?;
+            if chunk.is_empty() {
+                break;
+            }
+            count -= chunk.len();
+            let listed = chunk.into_iter().map(|(name, is_directory)| {
+                let path = state.shown.path(&manifest::join(path, &name), is_directory);
+                Listed::to_delete(path.into_bytes())
+            });
+            reporter.listed(listed.collect());
         }
         Ok(())
     }

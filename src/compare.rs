@@ -107,6 +107,22 @@ impl Extras {
         Ok(chunk)
     }
 
+    /// Gives the next `count` of them, in order, from where the last chunk
+    /// ended, to `to`, whose own come before.
+    pub fn give(&mut self, mut count: usize, to: &mut Extras) -> io::Result<()> {
+        while count > 0 {
+            let chunk = self.next_chunk(count.min(CHUNK))?;
+            if chunk.is_empty() {
+                break;
+            }
+            count -= chunk.len();
+            for (name, is_directory) in chunk {
+                to.push(&name, is_directory)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Them all, from where the last chunk ended, kept through `keep`, as
     /// new ones.
     pub fn filtered(
