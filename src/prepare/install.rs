@@ -324,7 +324,7 @@ why=
 guarding=
 ferry_dropped() {{
     kill "$fetching" $guarding 2>/dev/null
-    wait "$fetching" 2>/dev/null
+    wait "$fetching" $guarding 2>/dev/null
     rm -f "$tmp" "$tmp.said" "$tmp.quiet"
     ferry_end
     exit 1

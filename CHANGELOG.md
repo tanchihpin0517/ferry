@@ -126,6 +126,9 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   session was given up on, and the install failed, each time. It is now
   given up on once nothing came for 20 seconds, and Ferry is uploaded. And
   a download ends, and leaves nothing behind, when you stop Ferry.
+- **A host whose `sh` is an older `bash`, as on macOS and RHEL 8, no longer
+  shows `Terminated` and lines of Ferry's script** each time Ferry starts
+  there.
 
 ## [0.24.0] - 2026-11-20
 

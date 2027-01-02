@@ -198,6 +198,9 @@ pub fn new_tag() -> io::Result<String> {
 /// `ferry_end`, which ends the heartbeat, as the session's commands end; and
 /// `ferry_become COMMAND`, which ends the heartbeat and runs the command in
 /// the session's place. Without a heartbeat, each does only what is left.
+/// What of the heartbeat is ended is waited for too, silently: an older
+/// `bash`, as macOS and RHEL 8 have for `sh`, says on standard error, which
+/// the user sees, that a job was terminated, as it next waits for anything.
 pub fn framing(tag: &str) -> String {
     format!(
         r#"tag={tag}
@@ -226,13 +229,17 @@ ferry_watch() {{
 ferry_unwatch() {{
     if [ -n "$ferry_activity" ]; then rm -f "$ferry_activity.watch"; fi
 }}
+ferry_stop() {{
+    {{ kill "$1"; wait "$1"; }} 2>/dev/null || :
+}}
 ferry_quiet() {{
-    if [ -n "$ferry_watchdog" ]; then kill "$ferry_watchdog" 2>/dev/null || :; fi
+    if [ -n "$ferry_watchdog" ]; then ferry_stop "$ferry_watchdog"; fi
+    ferry_watchdog=
     ferry_clear
     ferry_activity=
 }}
 ferry_end() {{
-    if [ -n "$ferry_alive" ]; then kill "$ferry_alive" 2>/dev/null || :; fi
+    if [ -n "$ferry_alive" ]; then ferry_stop "$ferry_alive"; fi
     ferry_alive=
     ferry_quiet
 }}
