@@ -24,6 +24,10 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   what in it would be deleted, rather than the directory, which stays.
   Before, each was listed as if it would go well, with an exit status of 0,
   and the run then failed, or kept it.
+- **`Compression yes` in `~/.ssh/config` no longer slows Ferry down.** Ferry
+  compresses what it sends itself, and has `ssh` not do it again on one
+  core: 256 MiB at 1 Gbit/s took 7.5 s with it, and takes 2.4 s. A ControlMaster of yours that is up already keeps what it
+  has.
 
 ### Fixed
 
