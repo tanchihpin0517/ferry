@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use rustix::termios::{self, OptionalActions};
 
 pub use join::{Joining, STRAIGHT, join, listen};
 
@@ -147,6 +148,20 @@ impl Holder {
         self.child.kill();
         self.child.wait();
     }
+
+    /// Ends one that may be asking for a password in the terminal: told to
+    /// end, `ssh` first puts back the terminal's echo, which it turned off.
+    /// One that does not within [`STOP_WAIT`] is killed.
+    fn stop(self) {
+        self.child.signal(child::Signal::Term);
+        if self
+            .child
+            .wait_until(std::time::Instant::now() + STOP_WAIT)
+            .is_none()
+        {
+            self.end();
+        }
+    }
 }
 
 impl Transport {
@@ -161,8 +176,8 @@ impl Transport {
         };
         let node = under.open(New::Host, host)?;
         let link = node.open(New::Plain, &format!("the link to {host}"))?;
-        let ssh = Ssh::new(host, ssh::configured(host))?;
-        let holder = log_in(&ssh)?;
+        let ssh = Ssh::new(host, ssh::configured(host, node.scope())?)?;
+        let holder = log_in(&ssh, node.scope())?;
         Ok(Self::Ssh(Held {
             ssh,
             holder,
@@ -530,24 +545,31 @@ fn carried(
 /// Opens the SSH connection: quietly first, which needs nothing typed with a
 /// key or a master still up, then asking in the terminal. Without a terminal
 /// to ask in, it fails, saying why, as `ssh` said it: a login it needs only
-/// where `ssh` was refused one. Returns the `ssh -N` that holds it open, if
-/// one does.
-fn log_in(ssh: &Ssh) -> Result<Option<Holder>> {
+/// where `ssh` was refused one. Once `scope` ends, as a Ctrl-C ends a
+/// host's that is logging in, it ends, and asks for nothing. Returns the
+/// `ssh -N` that holds it open, if one does.
+fn log_in(ssh: &Ssh, scope: &Scope) -> Result<Option<Holder>> {
     let which = "the SSH connection";
-    let up = || master_up(ssh);
+    let wait = crate::inject::master_wait().unwrap_or(MASTER_WAIT);
+    let up = || master_up(ssh.check(), scope);
     let quietly = {
         let _shown = crate::status::show(format!("connecting to {}", ssh.host()));
-        hold(up, ssh.hold_quietly(), true)
+        hold(up, ssh.hold_quietly(), true, scope, wait)
     };
     let error = match quietly {
         Ok(holder) => return Ok(holder),
         Err(error) => error,
     };
+    // A Ctrl-C in the terminal goes to `ssh` too, which may have ended of it
+    // before the monitor ends the scope.
+    if !scope.sleep(LOOK) {
+        scope.check()?;
+    }
     // Asking would run it no better.
     if error.is::<CannotRun>() {
         return Err(error.context(format!("{}: {which}", ssh.host())));
     }
-    if std::fs::File::open("/dev/tty").is_err() {
+    let Ok(terminal) = std::fs::File::open("/dev/tty") else {
         if refused_a_login(&error) {
             bail!(
                 "{}: {which} needs a login, and there is no terminal to type it in: {error:#}",
@@ -555,8 +577,16 @@ fn log_in(ssh: &Ssh) -> Result<Option<Holder>> {
             );
         }
         bail!("{}: {which} failed: {error:#}", ssh.host());
+    };
+    let settings = termios::tcgetattr(&terminal);
+    let asked = hold(up, ssh.hold(), false, scope, wait);
+    // One killed as it asked leaves the terminal's echo off.
+    if asked.is_err()
+        && let Ok(settings) = settings
+    {
+        let _ = termios::tcsetattr(&terminal, OptionalActions::Now, &settings);
     }
-    hold(up, ssh.hold(), false).with_context(|| {
+    asked.with_context(|| {
         format!(
             "{}: {which}, which also failed without asking: {error:#}",
             ssh.host()
@@ -596,14 +626,32 @@ fn refused_a_login(error: &anyhow::Error) -> bool {
 /// ignores `ControlPath`, keeps it from being shared.
 const MASTER_WAIT: Duration = Duration::from_secs(30);
 
-/// Whether the ControlMaster that `ssh` would share answers.
-fn master_up(ssh: &Ssh) -> bool {
-    ssh.check()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+/// How often a login is looked at, until its master is up.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// How long an `ssh` told to end may take, before it is killed.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the ControlMaster that `ssh` would share answers, as `check`, its
+/// `ssh -O check`, says; the end of `scope`, should that come first.
+fn master_up(mut check: Command, scope: &Scope) -> Result<bool> {
+    let Ok(check) = Child::spawn(
+        check
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        None,
+    ) else {
+        return Ok(false);
+    };
+    match check.wait_in(scope, None) {
+        Ok(status) => Ok(status.is_some_and(|status| status.success())),
+        Err(ended) => {
+            check.kill();
+            check.wait();
+            Err(ended.into())
+        }
+    }
 }
 
 /// Starts `holder`, an `ssh -N`, and waits until the ControlMaster is up, as
@@ -614,10 +662,17 @@ fn master_up(ssh: &Ssh) -> bool {
 /// needs none: given one, `ssh -N` asks it for a session, which starts a
 /// login shell on the host. A `quiet` one says nothing in the terminal:
 /// what `ssh` says goes to a file, read back for why it failed. It gives up
-/// on a master that never comes, after [`MASTER_WAIT`]; one that may ask in
-/// the terminal waits as long as the one typing takes.
-fn hold(up: impl Fn() -> bool, mut holder: Command, quiet: bool) -> Result<Option<Holder>> {
-    if up() {
+/// on a master that never comes, after `wait`; one that may ask in the
+/// terminal waits as long as the one typing takes. Either is ended once
+/// `scope` ends, or `up` fails.
+fn hold(
+    up: impl Fn() -> Result<bool>,
+    mut holder: Command,
+    quiet: bool,
+    scope: &Scope,
+    wait: Duration,
+) -> Result<Option<Holder>> {
+    if up()? {
         return Ok(None);
     }
     // A file, not a pipe: a master that `ssh` leaves in the background keeps
@@ -640,13 +695,15 @@ fn hold(up: impl Fn() -> bool, mut holder: Command, quiet: bool) -> Result<Optio
         child,
     };
     let started = std::time::Instant::now();
-    let wait = crate::inject::master_wait().unwrap_or(MASTER_WAIT);
-    loop {
-        let master = up();
+    let failed = loop {
+        let master = match up() {
+            Ok(master) => master,
+            Err(error) => break error,
+        };
         if let Some(status) = holder.child.try_wait() {
             // Ended, it is no longer one to end on exit.
             drop(holder);
-            if master || up() {
+            if master || up()? {
                 // It left the master running in the background.
                 return Ok(None);
             }
@@ -660,14 +717,19 @@ fn hold(up: impl Fn() -> bool, mut holder: Command, quiet: bool) -> Result<Optio
             return Ok(Some(holder));
         }
         if quiet && started.elapsed() > wait {
-            holder.end();
-            bail!(
+            break anyhow::anyhow!(
                 "ssh logged in, but no ControlMaster answered for {} s to share the connection",
                 wait.as_secs()
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        if !scope.sleep(LOOK)
+            && let Err(ended) = scope.check()
+        {
+            break ended.into();
+        }
+    };
+    holder.stop();
+    Err(failed)
 }
 
 /// A file for what a quiet `ssh` says, open, and already removed, private to
@@ -1635,7 +1697,9 @@ mod tests {
         let ran = temp.path().join("ran");
         let mut holder = Command::new("sh");
         holder.arg("-c").arg(format!("touch '{}'", ran.display()));
-        assert!(hold(|| true, holder, true).unwrap().is_none());
+        let scope = Scope::new().unwrap();
+        let held = hold(|| Ok(true), holder, true, &scope, MASTER_WAIT);
+        assert!(held.unwrap().is_none());
         assert!(!ran.exists());
     }
 
@@ -1651,8 +1715,11 @@ mod tests {
                 holder.arg("30");
                 // Not up before it starts; up once it has.
                 let asked = std::sync::atomic::AtomicU32::new(0);
-                let up = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
-                let holder = hold(up, holder, true).unwrap().expect("held");
+                let up = || Ok(asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0);
+                let scope = Scope::new().unwrap();
+                let holder = hold(up, holder, true, &scope, MASTER_WAIT)
+                    .unwrap()
+                    .expect("held");
                 let id = holder.child.id();
                 assert!(interrupt::ends_on_exit(id));
                 holder.end();
@@ -1689,13 +1756,15 @@ mod tests {
                 // gone as the master answers, whichever look finds it so.
                 let asked = std::sync::atomic::AtomicU32::new(0);
                 let up = || match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                    0 | 1 => false,
+                    0 | 1 => Ok(false),
                     _ => {
                         ended(id());
-                        true
+                        Ok(true)
                     }
                 };
-                assert!(hold(up, holder, true).unwrap().is_none());
+                let scope = Scope::new().unwrap();
+                let held = hold(up, holder, true, &scope, MASTER_WAIT);
+                assert!(held.unwrap().is_none());
                 assert!(!interrupt::ends_on_exit(id()));
             },
         );

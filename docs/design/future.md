@@ -195,10 +195,6 @@ left these, each weighed and not done then:
   compare the two's device and inode: what is put in its place between
   them is read. rsync does not check either; a test of it needs an
   injection point of its own.
-- **sudo's password prompt may outlast the first Ctrl-C.** A guess, not
-  seen: the prompt blocks reading `/dev/tty`. Ending it would take the
-  client monitor's stopping scope down to the prompt; trying it needs a
-  terminal and a sudo that asks.
 - **The queues' levels go two ways.** `Queues`, every 250 ms, and, with
   profiling, `Levels`, each second, carry the same gauges. One would change
   how the dashboard works out the bottleneck and the queue table, and how

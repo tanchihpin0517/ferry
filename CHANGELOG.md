@@ -25,6 +25,12 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   that neither opens nor fails, after 30 seconds; and one Ctrl-C stops it
   meanwhile. A round of `--watch` that meets one ends the watch, as any
   failure does.
+- **The first Ctrl-C, `SIGTERM` or `SIGHUP` stops Ferry while it logs in,
+  and while it asks for `sudo`'s password,** and nothing is asked again.
+  Before, one did nothing while an `ssh` Ferry ran there did not end, an
+  `ssh` that a Ctrl-C ended was followed by one that asked for a password,
+  and `sudo`'s prompt stayed until it was answered. The terminal's echo,
+  which either prompt turns off, is put back.
 
 ## [0.24.0] - 2026-11-20
 
