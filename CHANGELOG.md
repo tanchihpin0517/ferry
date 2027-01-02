@@ -15,6 +15,8 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 
 ## [Unreleased]
 
+## [0.25.0] - 2027-01-02
+
 ### Changed
 
 - **A dry run fails, and warns, as the run would.** Where a directory with
