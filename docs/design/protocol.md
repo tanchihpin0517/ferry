@@ -640,8 +640,8 @@ goes in the answers, a server's on its control pipe as a report.
 | `Look`, `Looked { id, outside }` | client → monitor, back | how what it started looks from outside |
 
 **`Report`**, from a server to the client: on its control pipe, `Metrics`
-and `Carried`, every second, `Snapshot`, `Failed` and `Done`; on its
-reports pipe, `Counts`, `Listed`, `Said`, `Queues`, `Transferring`,
+and `Carried`, every second, `Joined`, its streams having come, `Started`,
+each having started, `Snapshot`, `Failed` and `Done`; on its reports pipe, `Counts`, `Listed`, `Said`, `Queues`, `Transferring`,
 `Deleted`, `Busy`, `Levels`, and last `Profile`. The watcher's, on its
 control pipe: `Watching`, `Changed`, and `Unwatched { path, why }`.
 `Round` and `Waiting`, a watch's round starting and what it waits for

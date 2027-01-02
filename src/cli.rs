@@ -1103,12 +1103,22 @@ fn watching(
 
 /// Preparing failed, as `error` says: the monitor ends the transfer, and
 /// says why it failed, a server's internal error before all, as a
-/// transfer's end does, or that it was stopped, as asked.
+/// transfer's end does, or that it was stopped, as asked; or that a
+/// stream's channel ended, which what was being prepared then failed for.
 fn failed_preparing(client: &monitor::client::Client, error: anyhow::Error) -> anyhow::Error {
     client.fail(format!("{error:#}"));
     let over = client.wait();
     stopped(&over.reason)
         .or_else(|| internal(&over))
+        .or_else(|| {
+            let cause = match &over.reason {
+                monitor::Reason::Failed(cause @ monitor::Cause::Unjoined { .. }) => cause,
+                _ => return None,
+            };
+            let timing = monitor::Timing::wanted();
+            let why = monitor::client::describe(cause, &over.names, timing);
+            Some(anyhow::anyhow!("{why}"))
+        })
         .unwrap_or(error)
 }
 

@@ -893,7 +893,8 @@ and each host, the top of what Ferry runs there. The peers know none of it.
 - **One silence.** Three times end anything, each the design's one
   silence, 30 seconds: how long a host may be silent before it is lost; how
   long what is awaited before a heartbeat may take, as a monitor's being
-  followed, or a connection's saying what it is; and the grace a host that
+  followed, a connection's saying what it is, or a channel's getting
+  through; and the grace a host that
   lost its connection gives what it started. Other times only change what
   is shown, or how a key is read: a wait is said past a second, a second
   Ctrl-C forces within 3 seconds, and where every thread is, is said once
@@ -934,6 +935,21 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   holds through `--remote-sudo`; where `sudo` puts a pipe of its own in
   between, as its I/O logging does, the server sees it, and says its
   lifeline cannot be relied on.
+- **A channel that does not get through fails the transfer.** An `ssh` that
+  is to carry a channel may end, as where `sshd` refuses one, or may wait
+  for ever, as one past `sshd`'s `MaxSessions`, which logs in by itself and
+  asks for a password. Of the link, and of a control connection, the client
+  waits for the start mark itself, for the silence at most. A stream's goes
+  to a server, which waits for its streams with no time of its own, and has
+  nothing that would break: so each server says on its control connection
+  when all its streams came, and when each started, which means that the
+  other has them too. Until one of them says so of a server, a stream's
+  channel to it that ends fails the transfer, as does one not through
+  within the silence, and the failure names the channel, whatever the other
+  server, which sees the stream end, said first; and a server without its
+  streams is told it is over as the transfer ends, as the watcher is. A
+  channel not through yet is killed as the transfer ends, for whatever
+  reason: it holds nothing that could be lost.
 - **What can be seen is waited for.** A server that is stopped, as by
   Ctrl-Z or `SIGSTOP`, is said to be, and waited for: once it goes on, so
   does the transfer. Whatever is awaited past a second is said, with how it

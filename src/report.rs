@@ -142,6 +142,14 @@ pub enum Report {
     /// another came first. Sent on the control connection as the peer
     /// fails.
     Failed(String),
+    /// Each of the server's streams came: sent on the control connection.
+    /// Until then, the server would wait for one that never comes, and sees
+    /// nothing break: the client ends it itself, should the transfer fail.
+    Joined,
+    /// Each stream started: the server at its other end has it too. Said by
+    /// both servers, as what one says may wait long behind the data, which
+    /// goes at once: the other's goes the other way.
+    Started,
     /// The server's peer is done, and its stream's end written: the server
     /// ends as the client closes its control connection.
     Done,

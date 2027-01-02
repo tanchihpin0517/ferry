@@ -183,6 +183,7 @@ pub fn serve(build: &str, sudo: bool, port: bool, lifeline: bool) -> Result<()> 
                 *slot = Some(wire);
             }
         }
+        let _ = tell(&Report::Joined);
         // The streams are one connection, whose pipes the peers read and write:
         // the other side's start mark found on each, past what a host's shell
         // printed. One that never starts, as one cut short before that mark
@@ -200,6 +201,7 @@ pub fn serve(build: &str, sudo: bool, port: bool, lifeline: bool) -> Result<()> 
             }
             wires.push(wire);
         }
+        let _ = tell(&Report::Started);
         let windows = pipes::Windows {
             manifest: match hello.paced_bytes {
                 0 => pipes::Windows::default().manifest,

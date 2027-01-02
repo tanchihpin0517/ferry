@@ -116,7 +116,7 @@ pub fn start(
         .expect("installed before any server starts");
     // Only the server runs through sudo; what joins it does so as the login
     // user.
-    let mut control = match &at.monitor {
+    let control = match &at.monitor {
         Some(monitor) => {
             let asks = sudo.map(|sudo| {
                 if sudo.asks_password() {
@@ -128,13 +128,16 @@ pub fn start(
             let first = sudo.map(Sudo::first).unwrap_or_default();
             monitor
                 .server(asks, &first, &worker)
-                .with_context(|| place.clone())?
+                .with_context(|| place.clone())
         }
         None => transport.control(
             &remote::script(&program, &["server", "--lifeline"]),
             &worker,
-        )?,
+        ),
     };
+    // Nothing else would say that one which could not be asked for, or
+    // started, is not there to wait for.
+    let mut control = control.inspect_err(|_| worker.not_started())?;
     let mut welcome = control
         .handshake(hello(role, root))
         .with_context(|| place.clone())?;

@@ -369,7 +369,7 @@ packet 是 `[type：1 個位元組][長度：4 個位元組，little-endian][pay
 | `Awaiting { ids }` | monitor → client | 被叫停之後，它還在等什麼 |
 | `Look`、`Looked { id, outside }` | client → monitor，回覆 | 它啟動的從外面看起來怎樣 |
 
-**`Report`**，server 給 client：在它的 control pipe 上，每秒的 `Metrics` 與 `Carried`，以及 `Snapshot`、`Failed` 與 `Done`；在它的 reports pipe 上，`Counts`、`Listed`、`Said`、`Queues`、`Transferring`、`Deleted`、`Busy`、`Levels`，最後是 `Profile`。watcher 的，在它的 control pipe 上：`Watching`、`Changed`，以及 `Unwatched { path, why }`。`Round` 與 `Waiting`，即 watch 的一輪開始，以及兩輪之間在等什麼，是 client 自己給顯示用的，和 `Busy`、`Levels` 一樣，不經過任何連線。
+**`Report`**，server 給 client：在它的 control pipe 上，每秒的 `Metrics` 與 `Carried`，以及 `Joined`（它的 stream 都到了）、`Started`（每條都開始了）、`Snapshot`、`Failed` 與 `Done`；在它的 reports pipe 上，`Counts`、`Listed`、`Said`、`Queues`、`Transferring`、`Deleted`、`Busy`、`Levels`，最後是 `Profile`。watcher 的，在它的 control pipe 上：`Watching`、`Changed`，以及 `Unwatched { path, why }`。`Round` 與 `Waiting`，即 watch 的一輪開始，以及兩輪之間在等什麼，是 client 自己給顯示用的，和 `Busy`、`Levels` 一樣，不經過任何連線。
 
 ## pipe 攜帶什麼
 
