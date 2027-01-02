@@ -642,6 +642,19 @@ runs on the host.
   cores, and `ssh` would do it again on one; and
   `ConnectTimeout=10` unless `ssh -G` shows one of yours. A master of your
   own that is up already keeps the compression it has.
+- **Ferry's own master takes AES-GCM first.** All a transfer sends to a
+  host goes over one SSH connection, encrypted on one core at each end, and
+  OpenSSH's first choice, `chacha20-poly1305@openssh.com`, holds it back on
+  a fast network: 1 GiB went at 490 MB/s with it, and at 963 MB/s with
+  `aes128-gcm@openssh.com`, over a simulated link with no limit. So the
+  client puts that one first, and the rest of `ssh`'s list after it, for a
+  host that has not got it. It does so only for a master of Ferry's own;
+  where `ssh` has it, and not first; where its processor has AES
+  instructions; and where the list is the one `ssh` comes with, as `ssh -F
+  none -G` says it, so that `Ciphers` in your configuration, or the
+  system's, as a distribution's crypto policy, is left as it is. Whether
+  the host's processor has the instructions is not known before the login:
+  on one without, as some small ARM boards, it may be slower.
 - **What goes through the master never logs in by itself.** Where the
   master is gone, or refuses a session, as `sshd` does past its
   `MaxSessions`, `ssh` would connect anew, with a key, or asking for a

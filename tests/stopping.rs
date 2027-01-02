@@ -26,22 +26,33 @@ use rustix::termios::{LocalModes, tcgetattr};
 const PATIENCE: Duration = Duration::from_secs(15);
 
 /// A fake `ssh`, which runs what it is given here. `FAKE_STUCK` names what
-/// hangs: `-G`, `-O`, `-N`, or `ask`, which has a quiet login refused, and
+/// hangs: `-G`, `-O`, `-N`, `unconfigured`, the `-G` that reads no
+/// configuration, to see whether the ciphers are `ssh`'s own, `path`, the
+/// `-G` that says where a master's socket is, or `ask`, which has a quiet login refused, and
 /// the one that may ask turn the echo off, ask, and wait. Each that hangs
 /// writes its process ID to `stuck`.
 const SSH: &str = r#"#!/bin/sh
-what=session; quiet=
+what=session; quiet=; unconfigured=; path=
 for word in "$@"; do
     case "$word" in
         -G|-O|-N) what=$word ;;
         BatchMode=yes) quiet=1 ;;
+        none) unconfigured=1 ;;
+        ControlPath=*) path=1 ;;
         --) break ;;
     esac
 done
 stick() { echo $$ >> "$FAKE_DIR/stuck"; exec sleep 1000; }
 if [ "$what" = "$FAKE_STUCK" ]; then stick; fi
 case "$what" in
-    -G) exit 0 ;;
+    -G)
+        if [ "$FAKE_STUCK" = unconfigured ] && [ -n "$unconfigured" ]; then stick; fi
+        if [ "$FAKE_STUCK" = path ]; then
+            if [ -n "$path" ]; then stick; fi
+            echo 'proxyjump jump'
+        fi
+        echo 'ciphers chacha20-poly1305@openssh.com,aes128-gcm@openssh.com'
+        exit 0 ;;
     -O) [ "$FAKE_STUCK" != -N ] && [ "$FAKE_STUCK" != ask ]; exit ;;
     -N)
         if [ -n "$quiet" ]; then echo "Permission denied" >&2; exit 255; fi
@@ -301,6 +312,26 @@ fn stops_while_stuck(stuck: &'static str) {
 #[test]
 fn it_stops_while_the_ssh_configuration_is_read() {
     stops_while_stuck("-G");
+}
+
+/// Each `ssh -G` but the first too: the one that says whether the ciphers
+/// are `ssh`'s own, where this processor has AES instructions, without which
+/// it is not asked, and the one that says where a master's socket is.
+#[test]
+fn it_stops_while_ssh_says_more_of_the_configuration() {
+    stops_while_stuck("unconfigured");
+    stops_while_stuck("path");
+}
+
+/// Whether the ciphers are `ssh`'s own is done without, once `ssh` does not
+/// say so within the silence: they stay as they are.
+#[test]
+fn a_transfer_goes_on_without_knowing_the_ciphers() {
+    let mut ferry = Ferry::start_with("unconfigured", &[], &[("FERRY_TEST_SILENCE", "3")]);
+    let status = ferry.ended(PATIENCE);
+    assert!(status.success(), "{}", ferry.shown());
+    assert!(ferry.stuck().is_empty());
+    assert!(ferry.temp.path().join("destination/file").exists());
 }
 
 #[test]

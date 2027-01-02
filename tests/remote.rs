@@ -1559,6 +1559,69 @@ fn transfers_through_a_host_over_several_streams() {
     }
 }
 
+/// Ferry's own master takes AES-GCM first, which is about twice as fast, the
+/// rest after it; where the configuration says which ciphers to use, or the
+/// master is your own, they are left as they are.
+#[test]
+fn a_master_of_ferrys_takes_the_fast_cipher_first_unless_told() {
+    let fast = "aes128-gcm@openssh.com";
+    let defaults = Command::new("ssh")
+        .args(["-F", "none", "-G", "--", "nohost.invalid"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let defaults = defaults
+        .lines()
+        .find_map(|line| line.strip_prefix("ciphers "))
+        .unwrap_or_default();
+    let quick = fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| {
+        info.contains(" aes") && (info.contains(" pclmulqdq") || info.contains(" pmull"))
+    });
+    // An `ssh` that has it, but not first; and a processor known to be fast
+    // with it.
+    if !defaults.contains(fast) || defaults.starts_with(fast) || !quick {
+        return;
+    }
+    for (name, config, expected) in [
+        ("none", "Host host\n  HostName 192.0.2.1\n", None),
+        (
+            "ciphers",
+            "Host host\n  Ciphers aes256-ctr,aes128-gcm@openssh.com\n",
+            Some("aes256-ctr,aes128-gcm@openssh.com"),
+        ),
+        (
+            "without",
+            "Host *\n  Ciphers -aes128-gcm@openssh.com\n",
+            Some(""),
+        ),
+        (
+            "yours",
+            "Host host\n  ControlMaster auto\n  ControlPath /tmp/mine-%C\n",
+            Some(defaults),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let ssh = configured_ssh(temp.path(), config);
+        let output = copy_without_terminal(temp.path(), ssh.to_str().unwrap(), &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {stderr}");
+        let runs = options_given(temp.path());
+        let holding = runs
+            .iter()
+            .find(|options| options.iter().any(|option| option == "-N"))
+            .unwrap();
+        let ciphers = as_ssh_reads(temp.path(), holding, "host")["ciphers"].clone();
+        match expected {
+            Some("") => assert!(!ciphers.contains(fast), "{name}: {ciphers}"),
+            Some(expected) => assert_eq!(ciphers, expected, "{name}"),
+            None => {
+                let rest: Vec<&str> = defaults.split(',').filter(|one| *one != fast).collect();
+                assert_eq!(ciphers, format!("{fast},{}", rest.join(",")), "{name}");
+            }
+        }
+    }
+}
+
 /// A fake `ssh` whose host lets a connection have `most` sessions at once,
 /// as `sshd`'s `MaxSessions` does, and refuses one more as `ssh` says so.
 fn refusing_ssh(temp: &Path, most: usize) -> PathBuf {

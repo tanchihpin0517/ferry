@@ -732,6 +732,15 @@ never during the transfer.
   `MaxSessions`, unless told otherwise; Ferry then takes at most 9, and
   goes on with fewer streams where it lets through fewer, down to one,
   which takes 4 in all.
+- **Encrypted with AES-GCM first.** On an SSH connection of its own, Ferry
+  has `ssh` prefer `aes128-gcm@openssh.com`, about twice as fast as
+  OpenSSH's own first choice where both processors have AES instructions,
+  as nearly all do but those of some small ARM boards. Ferry sees only this
+  machine's; should a host without them be slower for it, or should you
+  want other ciphers, set `Ciphers` for it in `~/.ssh/config`, such as
+  `Ciphers -aes128-gcm@openssh.com`, which takes it out: where your
+  configuration, or the system's, makes the list another than `ssh`'s own,
+  Ferry leaves it as it is.
 - **No other login.** What Ferry runs on the host goes over this SSH
   connection or fails: it never logs in again by itself, nor asks for a
   password later.

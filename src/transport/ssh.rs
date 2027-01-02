@@ -10,13 +10,15 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rustix::event::PollFlags;
 
 use super::child::Child;
-use super::scope::Scope;
+use super::scope::{Scope, Waited};
 use crate::home;
+use crate::monitor::Timing;
 use crate::profile::State;
 use crate::remote::shell;
 
@@ -48,6 +50,9 @@ pub struct Configured {
     /// the place of the first, and stops the second, either of which may
     /// change what `%C` and the like in `ControlPath` stand for.
     pub renamed_by_proxy: bool,
+    /// The ciphers to give a master of Ferry's own, in order, where yours
+    /// are as they come with `ssh`; see [`fast_cipher_first`].
+    pub ciphers: Option<String>,
 }
 
 /// Options for every `ssh` Ferry runs, whatever the configuration says:
@@ -76,6 +81,12 @@ const THROUGH_MASTER: [&str; 3] = [
     "BatchMode=yes",
 ];
 
+/// The cipher that goes first on a master of Ferry's own: all a transfer
+/// sends goes through one core at each end, where it is about twice as fast
+/// as OpenSSH's first, chacha20-poly1305, given a processor with AES
+/// instructions.
+const FAST_CIPHER: &str = "aes128-gcm@openssh.com";
+
 /// The option that has an `ssh` connect to nothing: what it would connect
 /// through ends at once.
 const NO_CONNECTION: &str = "ProxyCommand=false";
@@ -95,6 +106,9 @@ impl Ssh {
         }
         if !configured.yours {
             options.extend(control_options()?);
+            if let Some(ciphers) = configured.ciphers {
+                options.extend(["-o".to_owned(), format!("Ciphers={ciphers}")]);
+            }
         }
         let mut through: Vec<String> = THROUGH_MASTER.map(str::to_owned).into();
         if !configured.renamed_by_proxy {
@@ -242,15 +256,32 @@ fn words(value: &str) -> Option<Vec<String>> {
 /// nothing, where it cannot be read. It may take long, as a `Match exec` of
 /// yours runs a command: once `scope` ends, it is ended, and this fails.
 pub fn configured(host: &str, scope: &Scope) -> Result<Configured> {
-    let Some(read) = Read::with(host, &[], scope)? else {
+    let Some(read) = Read::with(&[], host, scope, None)? else {
         return Ok(Configured::default());
     };
     let set = |name: &str| {
         read.option(name)
             .is_some_and(|value| !["false", "no", "none"].contains(&value))
     };
+    let yours = set("controlmaster") && set("controlpath");
+    let first = (!yours && aes_is_fast())
+        .then(|| fast_cipher_first(read.option("ciphers")?))
+        .flatten();
+    let ciphers = match first {
+        None => None,
+        Some(first) => {
+            // With no configuration at all, yours or the system's. It runs
+            // nothing of yours, and is quick, or is done without.
+            let silence = Timing::wanted().silence;
+            let without = Read::with(&["-F", "none"], host, scope, Some(silence))?;
+            without
+                .is_some_and(|without| without.option("ciphers") == read.option("ciphers"))
+                .then_some(first)
+        }
+    };
     Ok(Configured {
-        yours: set("controlmaster") && set("controlpath"),
+        yours,
+        ciphers,
         connect_timeout: set("connecttimeout"),
         renamed_by_proxy: set("proxyjump") || set("canonicalizehostname"),
     })
@@ -261,8 +292,15 @@ struct Read(String);
 
 impl Read {
     /// The options an `ssh` given `arguments` has for `host`; none where
-    /// they cannot be read. Once `scope` ends, it is ended, and this fails.
-    fn with(host: &str, arguments: &[String], scope: &Scope) -> Result<Option<Self>> {
+    /// they cannot be read, or not `within` that long, if given. Once `scope`
+    /// ends, it is ended, and this fails.
+    fn with(
+        arguments: &[&str],
+        host: &str,
+        scope: &Scope,
+        within: Option<Duration>,
+    ) -> Result<Option<Self>> {
+        let due = within.map(|within| Instant::now() + within);
         let mut command = program();
         crate::interrupt::unblock_in_child(&mut command)
             .args(arguments)
@@ -276,9 +314,10 @@ impl Read {
         let mut output = child.stdout.take().expect("piped");
         let mut said = Vec::new();
         let read = loop {
-            let waited = scope.wait(&output, PollFlags::IN, None, State::Work);
-            if let Err(error) = waited {
-                break Err(error);
+            match scope.wait(&output, PollFlags::IN, due, State::Work) {
+                Ok(Waited::Ready) => {}
+                Ok(Waited::TimedOut) => break Err(io::ErrorKind::TimedOut.into()),
+                Err(error) => break Err(error),
             }
             let mut part = [0; 8192];
             match output.read(&mut part) {
@@ -311,12 +350,44 @@ impl Read {
 /// `ssh -G` says it, every `%` in it filled in; none from an `ssh` whose
 /// `-G` leaves one as it is.
 fn control_path(host: &str, options: &[String], scope: &Scope) -> Result<Option<String>> {
-    let read = Read::with(host, options, scope)?;
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let read = Read::with(&options, host, scope, None)?;
     Ok(read.and_then(|read| {
         read.option("controlpath")
             .filter(|path| *path != "none" && !path.contains(['%', '"']))
             .map(str::to_owned)
     }))
+}
+
+/// `ciphers`, as `ssh -G` lists them, with [`FAST_CIPHER`] first, the rest
+/// after it in their order, so that a host that has not got it, or will not
+/// have it, still agrees on one of them; none where this `ssh` has not got
+/// it, or where it is first already.
+fn fast_cipher_first(ciphers: &str) -> Option<String> {
+    let all: Vec<&str> = ciphers.split(',').collect();
+    if all.first() == Some(&FAST_CIPHER) || !all.contains(&FAST_CIPHER) {
+        return None;
+    }
+    let rest = all.into_iter().filter(|cipher| *cipher != FAST_CIPHER);
+    Some(
+        std::iter::once(FAST_CIPHER)
+            .chain(rest)
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// Whether this machine's processor has the instructions AES-GCM is fast
+/// with, without which it is slower than chacha20-poly1305.
+fn aes_is_fast() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("aes")
+        && std::arch::is_x86_feature_detected!("pclmulqdq");
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("pmull");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return false;
 }
 
 /// Options for a ControlMaster of Ferry's own: the first `ssh` becomes the
@@ -431,6 +502,32 @@ mod tests {
                     assert!(at.is_some_and(|at| at < end), "{option} in {arguments:?}");
                 }
             }
+        }
+    }
+
+    /// The fast cipher goes before the rest, which stay, and only on a master
+    /// of Ferry's own.
+    #[test]
+    fn the_fast_cipher_goes_first_and_the_rest_stay() {
+        assert_eq!(
+            fast_cipher_first("chacha20-poly1305@openssh.com,aes128-ctr,aes128-gcm@openssh.com")
+                .as_deref(),
+            Some("aes128-gcm@openssh.com,chacha20-poly1305@openssh.com,aes128-ctr")
+        );
+        assert_eq!(fast_cipher_first("aes128-gcm@openssh.com,aes128-ctr"), None);
+        assert_eq!(
+            fast_cipher_first("chacha20-poly1305@openssh.com,aes128-ctr"),
+            None
+        );
+        for (yours, given) in [(false, true), (true, false)] {
+            let configured = Configured {
+                yours,
+                ciphers: Some("a,b".to_owned()),
+                ..Configured::default()
+            };
+            let ssh = to_host(configured);
+            let has = ssh.options.iter().any(|option| option == "Ciphers=a,b");
+            assert_eq!(has, given, "yours: {yours}");
         }
     }
 
