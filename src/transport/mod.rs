@@ -375,7 +375,8 @@ impl Transport {
                 }
                 // Each is a session then.
                 (_, Reach::Join(_)) => bail!(
-                    "{}: a channel ended before it started, as where {NO_MORE_SESSIONS}",
+                    "{}: a channel ended before it started, as where {NO_MORE_SESSIONS}, \
+                     or the Ferry it runs there is gone",
                     self.place()
                 ),
                 (Self::Local(_), _) => {
