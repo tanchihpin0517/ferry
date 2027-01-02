@@ -682,7 +682,8 @@ runs on the host.
   host that has not got it. It does so only for a master of Ferry's own;
   where `ssh` has it, and not first; where its processor has AES
   instructions; and where the list is the one `ssh` comes with, as `ssh -F
-  none -G` says it, so that `Ciphers` in your configuration, or the
+  none -G` says it, which is waited for 30 seconds at most, and done
+  without then, so that `Ciphers` in your configuration, or the
   system's, as a distribution's crypto policy, is left as it is. Whether
   the host's processor has the instructions is not known before the login:
   on one without, as some small ARM boards, it may be slower.
@@ -1013,8 +1014,8 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   lifeline cannot be relied on.
 - **A channel that does not get through fails the transfer.** An `ssh` that
   is to carry a channel may end, as where `sshd` refuses one, or may wait
-  for ever, as one past `sshd`'s `MaxSessions`, which logs in by itself and
-  asks for a password. Of the link, and of a control connection, the client
+  for ever, as where the ControlMaster, or what it runs on the host, no
+  longer answers. Of the link, and of a control connection, the client
   waits for the start mark itself, for the silence at most. A stream's goes
   to a server, which waits for its streams with no time of its own, and has
   nothing that would break: so each server says on its control connection
@@ -1025,7 +1026,11 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   server, which sees the stream end, said first; and a server without its
   streams is told it is over as the transfer ends, as the watcher is. A
   channel not through yet is killed as the transfer ends, for whatever
-  reason: it holds nothing that could be lost.
+  reason: it holds nothing that could be lost. The one exception is a
+  stream with `--remote-join` to or from this machine, which is a session
+  `sshd` may refuse for its `MaxSessions`: the client waits for its start
+  mark itself, and the transfer does without it, so long as one started;
+  from then on it is as any other.
 - **What can be seen is waited for.** A server that is stopped, as by
   Ctrl-Z or `SIGSTOP`, is said to be, and waited for: once it goes on, so
   does the transfer. Whatever is awaited past a second is said, with how it
