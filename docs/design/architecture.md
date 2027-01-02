@@ -407,7 +407,8 @@ stream.
   the fixtures of `ferry test`, and last the server, over whose control
   connection the handshake goes, the builds compared, the roles, the
   options, and the token by which the stream joins it is learned, and what
-  its root is: its device and inode, and those of each directory above it.
+  its root is: its device and inode, and those of each directory above it,
+  and, where the other server may be on another host, what NFS knows each by.
   Both servers then wait, having changed nothing, while the client checks
   their roots against each other: one that holds the other is refused, and
   a Destination that `sync` would empty by mistake asked about; see the

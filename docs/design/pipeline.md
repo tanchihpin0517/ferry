@@ -438,9 +438,11 @@ number in the figure's second phase.
 - **The scan never goes into the Destination's root.** The client refuses
   roots that overlap before anything starts; see the
   [overview](overview.md#behaviour-of-ferry-sync). A mount can still make
-  the Destination's root appear inside the Source, so on the same kernel the
-  Source is told its device and inode, and a directory it reaches that is
-  that root stops the transfer, rather than be read while it is written.
+  the Destination's root appear inside the Source, so the Source is told its
+  device and inode, on the same kernel, or its inode and NFS file handle, on
+  two that share a NAS, and a directory it reaches that is that root stops
+  the transfer, rather than be read while it is written. A root yet to be
+  made is told by the directory it is to be made in.
 - **What cannot be read is reported, and the scan goes on.** A name listed
   whose metadata cannot be read is still sent, as unreadable, so that the
   Destination leaves what it has of that name as it is, and `sync` never
@@ -650,9 +652,12 @@ the [figure in Scan](#1-scan).
   and takes 2.3 s and 1.7 s now; 20,000 in one directory took 5.8 s on
   NFS, and takes 3.5 s, and 10,000 in one took 8.7 s on WekaFS, and take
   6.7 s.
-- **The Source's root is never gone into, nor deleted.** On the same
-  kernel, the Destination is told the device and inode of the Source's root
-  and of each directory above it. The comparison does not go into a
+- **The Source's root is never gone into, nor deleted.** The Destination is
+  told the device and inode of the Source's root and of each directory above
+  it, on the same kernel; on two that share a NAS, the inode and the NFS
+  file handle, asked for here only of a directory that has one of those
+  inodes. Each directory is looked at before it is opened, and again as it
+  is, so that what is deleted in is what was looked at. The comparison does not go into a
   directory that is the Source's root, and no deletion removes one of them,
   at any depth: either stops the transfer, as a mount that puts one root
   inside the other would otherwise have the Destination delete the Source.

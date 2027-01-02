@@ -33,7 +33,16 @@ ferry update [--check | --version VERSION]
 
 SOURCE 與 DESTINATION 本身會在任何變動之前先檢查。`sync` 只能從目錄到目錄，或到尚不存在的 DESTINATION；SOURCE 是檔案時會被拒絕，並提示改用 `copy`；沒有結尾斜線的符號連結也會被拒絕，並提示加上斜線；rsync 則會把兩者複製進 DESTINATION，什麼都不刪。`copy` 拒絕把目錄複製到目錄以外的東西上；把檔案複製到目錄上，或以 `/` 結尾的 DESTINATION 上時，與 rsync 相同，會把它放進目錄裡，成為 `DESTINATION/NAME`。
 
-SOURCE 與 DESTINATION 不可重疊。DESTINATION 若就是 SOURCE、在 SOURCE 裡面，或包含 SOURCE，`copy` 與 `sync` 都會拒絕，dry run 也一樣：`ferry sync a/sub/ a` 會刪掉 Source，`ferry copy a/ a/sub` 會把它複製進自己裡面。兩者依 kernel 眼中的 device 與 inode 比較，所以 symlink 或同一目錄的其他寫法也一樣會被拒絕。傳輸期間會再檢查一次，所以若有 mount 讓其中一個出現在另一個裡面，傳輸會停止。共用網路檔案系統（例如 NFS）的兩台 host 目前不會比較：一台上的 DESTINATION 若在另一台上的 SOURCE 裡面，不會被發現。
+SOURCE 與 DESTINATION 不可重疊。DESTINATION 若就是 SOURCE、在 SOURCE 裡面，或包含 SOURCE，`copy` 與 `sync` 都會拒絕，dry run 也一樣：`ferry sync a/sub/ a` 會刪掉 Source，`ferry copy a/ a/sub` 會把它複製進自己裡面。兩者依 kernel 眼中的 device 與 inode 比較，所以 symlink 或同一目錄的其他寫法也一樣會被拒絕。傳輸期間會再檢查一次，所以若有 mount 讓其中一個出現在另一個裡面，傳輸會停止。
+
+以 NFS 共用一台 NAS 的兩台 host，只要都是 Linux，也做同樣的檢查：不論各自把 NAS 掛在哪裡，`ferry sync a:/nas/project/ b:/nas` 都會被拒絕。這時比較的是 inode 與 NFS file handle，兩台看到的相同。兩邊都在 NFS 上卻拿不到 handle 時，例如 kernel 太舊，`sync` 會警告，然後照常進行。以下情況，兩台 host 之間的重疊不會被發現：
+
+- 其他網路檔案系統，例如 SMB、Lustre、WekaFS；
+- 其中一台是 macOS；
+- 其中一台就是 NAS 本身，它的檔案在自己的磁碟上，不經過 NFS；
+- 兩台經由不同的 export 掛載同一份檔案。
+
+SOURCE 裡面的某個目錄若掛載在 DESTINATION 裡，不論是一台還是兩台，也不會被發現：`sync` 會像在其他目錄一樣刪除其中的東西。反過來，兩台 NAS 的 export 若設了相同的編號（`/etc/exports` 的 `fsid=`），而 SOURCE 或 DESTINATION 就是 export 的那個目錄本身，可能會被當成同一個而拒絕：請改為指定其中的一個目錄。
 
 `sync` 在刪除 `/`、某個家目錄，或包含家目錄的目錄（例如 `/home`，或單獨的 `host:`，也就是 `host` 上的家目錄）裡的東西之前，會先詢問：這些很容易打錯，而在那裡 sync 會刪掉 SOURCE 沒有的一切。沒有終端機可以詢問時，除非給了 `--allow-dangerous-destination`，否則拒絕；`--yes` 不算同意。dry run 只警告。`copy` 不刪除任何東西，所以不會詢問。mount point（例如 `/mnt/backup`）也不會詢問。詢問看的是 `sync` 刪除的地方：`ferry sync data/ ~` 會詢問，只刪 `~/data` 裡東西的 `ferry sync data ~` 不會。
 

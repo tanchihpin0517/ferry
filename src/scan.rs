@@ -46,9 +46,10 @@ use crate::errors::{self, Means, Met};
 use crate::filter::Filter;
 use crate::fsys::{self, Listed};
 use crate::manifest::{self, Entry, FileId, Kind, Manifest};
+use crate::nfs;
 use crate::pool::{self, Profiled};
 use crate::profile::{self, State};
-use crate::protocol::FileKey;
+use crate::protocol::Identity;
 use crate::report::Shown;
 use crate::sorted::{self, Keyed, Sorted, Sorter, Spill};
 use crate::stage::Stages;
@@ -140,9 +141,10 @@ pub fn scan(root: &OsStr, sink: &mut impl Sink) -> Result<()> {
 /// Where a scan goes no further.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Bounds<'a> {
-    /// A directory among these, which is the Destination's root, fails the
-    /// scan where it is reached, rather than be gone into.
-    pub avoid: &'a [FileKey],
+    /// A directory among these, which is the Destination's root, or the one
+    /// it is to be made in, fails the scan where it is reached, rather than
+    /// be gone into.
+    pub avoid: &'a [Identity],
     /// Stay on the root's filesystem, as rsync's `-x` does: a directory on
     /// another, a mount point, is sent, but not gone into.
     pub one_file_system: bool,
@@ -220,7 +222,9 @@ fn scan_with(
     if bounds.leaves_out(b"", b"", is_directory) {
         return sink.end();
     }
-    if bounds.avoid.contains(&stat.key()) {
+    let itself = stat.kind == rustix::fs::FileType::Symlink;
+    let known = || nfs::key_of(root, itself);
+    if nfs::is_any(bounds.avoid, &stat, known).context("look at the Source's root")? {
         bail!("the Destination's root is the Source's root");
     }
     sink.root(root_entry)?;
@@ -592,22 +596,24 @@ fn go_into(
     // that cannot be told is not.
     let avoid = listing.bounds.avoid;
     let opened = opened.and_then(|directory| {
-        let found = match avoid.is_empty() && device.is_none() {
-            true => None,
-            false => Some(crate::fsys::fstat(&directory)?),
-        };
-        Ok((directory, found))
+        if avoid.is_empty() && device.is_none() {
+            return Ok((directory, false, false));
+        }
+        let found = crate::fsys::fstat(&directory)?;
+        let avoided = nfs::is_any(avoid, &found, || nfs::key(&directory))?;
+        let elsewhere = device.is_some_and(|device| found.dev != device);
+        Ok((directory, avoided, elsewhere))
     });
     match opened {
-        Ok((_, Some(found))) if avoid.contains(&found.key()) => {
+        Ok((_, true, _)) => {
             batches.submit(Job::Avoided { path })?;
             Ok(None)
         }
-        Ok((_, Some(found))) if device.is_some_and(|device| found.dev != device) => {
+        Ok((_, _, true)) => {
             batches.submit(Job::Elsewhere { path })?;
             Ok(None)
         }
-        Ok((directory, _)) => list(Arc::new(directory), path, batches, listing),
+        Ok((directory, ..)) => list(Arc::new(directory), path, batches, listing),
         Err(error) => {
             batches.submit(Job::Unreadable { path, error })?;
             Ok(None)
@@ -1014,7 +1020,8 @@ mod tests {
         let avoid = [
             fsys::stat_root(root.path().join("a/destination").as_os_str())
                 .unwrap()
-                .key(),
+                .key()
+                .into(),
         ];
         let mut sink = Collect::default();
         let error = scan_in_batches(
@@ -1045,7 +1052,10 @@ mod tests {
         );
 
         // As the root itself, it is not scanned at all.
-        let avoid = [fsys::stat_root(root.path().as_os_str()).unwrap().key()];
+        let avoid = [fsys::stat_root(root.path().as_os_str())
+            .unwrap()
+            .key()
+            .into()];
         let mut sink = Collect::default();
         let error = scan_in_batches(
             root.path().as_os_str(),

@@ -25,7 +25,7 @@ use crate::manifest::{self, Entry, FileId, Kind, Manifest, Place};
 use crate::owners::Ownership;
 use crate::pool::{self, Profiled};
 use crate::profile;
-use crate::protocol::{self, Control};
+use crate::protocol::{self, Control, Identity};
 use crate::remove;
 use crate::report::{Count, Shown};
 use crate::scan;
@@ -294,7 +294,11 @@ pub(super) fn read_manifest(
             options.root.clone(),
             options.delete,
             !options.dry_run,
-            options.protect.first().copied(),
+            options
+                .protect
+                .first()
+                .filter(|root| **root != Identity::NotThere)
+                .cloned(),
         )
         .placed(options.placed);
         // More than one directory compared at once, each on a lane of its

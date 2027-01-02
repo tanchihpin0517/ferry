@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 
 use crate::manifest::{Entry, FileId, Kind, Timestamp};
-use crate::protocol::{FileKey, RootIdentity};
+use crate::nfs;
+use crate::protocol::{FileKey, Identity, RootIdentity};
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -333,8 +334,18 @@ pub fn lstat_root(path: &OsStr) -> io::Result<Meta> {
 /// root before anything changes; see [`RootIdentity`]. `as_entry`, a symlink
 /// is the root itself, as [`stat_transfer_root`] takes it. What cannot be
 /// found is left out: a chain that stops short, or none, compares as
-/// nothing.
-pub fn root_identity(root: &OsStr, as_entry: bool) -> RootIdentity {
+/// nothing. With `apart`, as the other root may be on another kernel, what
+/// NFS knows it by is found too, as it is now, whatever the kernel here
+/// still holds of it.
+pub fn root_identity(root: &OsStr, as_entry: bool, apart: bool) -> RootIdentity {
+    if apart {
+        nfs::refresh(Path::new(root));
+    }
+    identity_of(root, as_entry, apart)
+}
+
+/// [`root_identity`], as the kernel finds the root.
+fn identity_of(root: &OsStr, as_entry: bool, apart: bool) -> RootIdentity {
     // A symlink taken as itself, as one that leads to no directory always
     // is, is the root, not what it points to: the link, in its directory.
     if let Ok(stat) = stat_transfer_root(root, as_entry)
@@ -345,9 +356,14 @@ pub fn root_identity(root: &OsStr, as_entry: bool) -> RootIdentity {
             Some(parent) if !parent.as_os_str().is_empty() => parent.as_os_str(),
             _ => OsStr::new("."),
         };
-        let mut identity = root_identity(parent, false);
+        let mut identity = identity_of(parent, false, apart);
         if identity.exists {
             identity.chain.insert(0, stat.key());
+            if apart {
+                let known = nfs::key_of(Path::new(parent).join(name).as_os_str(), true);
+                identity.untold |= known.is_err();
+                identity.nfs.insert(0, known.ok().flatten());
+            }
             let mut canonical = PathBuf::from(OsString::from_vec(identity.canonical));
             canonical.push(name);
             identity.canonical = canonical.into_os_string().into_vec();
@@ -356,42 +372,13 @@ pub fn root_identity(root: &OsStr, as_entry: bool) -> RootIdentity {
     }
     let kernel = kernel();
     let homes = homes();
-    let unknown = || RootIdentity {
-        kernel: kernel.clone(),
-        canonical: root.as_bytes().to_vec(),
-        exists: false,
-        chain: Vec::new(),
-        homes: homes.clone(),
-    };
-    // A root not there yet is under its nearest ancestor that is: the names
-    // between, nearest the root first.
-    let mut existing = Path::new(if root.is_empty() {
-        OsStr::new(".")
-    } else {
-        root
-    })
-    .to_owned();
-    let mut missing: Vec<OsString> = Vec::new();
-    let canonical = loop {
-        match std::fs::canonicalize(&existing) {
-            Ok(canonical) => break canonical,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                let Some(name) = existing.file_name() else {
-                    return unknown();
-                };
-                missing.push(name.to_owned());
-                existing = match existing.parent() {
-                    Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
-                    _ => PathBuf::from("."),
-                };
-            }
-            Err(_) => return unknown(),
-        }
+    let Some((canonical, missing)) = nearest(Path::new(root)) else {
+        return RootIdentity {
+            kernel,
+            canonical: root.as_bytes().to_vec(),
+            homes,
+            ..RootIdentity::default()
+        };
     };
     // Each directory up from there, by its canonical path, which no symlink
     // is in: a stat needs only search on the way, where opening `..` would
@@ -405,6 +392,10 @@ pub fn root_identity(root: &OsStr, as_entry: bool) -> RootIdentity {
         }
         up = path.parent();
     }
+    let (nfs, untold) = match apart {
+        true => nfs::chain(&canonical),
+        false => (Vec::new(), false),
+    };
     let mut canonical = canonical;
     for name in missing.iter().rev() {
         canonical.push(name);
@@ -414,7 +405,38 @@ pub fn root_identity(root: &OsStr, as_entry: bool) -> RootIdentity {
         canonical: canonical.into_os_string().into_vec(),
         exists: missing.is_empty(),
         chain,
+        nfs,
+        untold,
         homes,
+    }
+}
+
+/// The canonical path of the nearest ancestor of `root` that is there,
+/// itself if it is, and the names between, nearest the root first; `None`
+/// if it cannot be found.
+pub(crate) fn nearest(root: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    let mut existing = match root.as_os_str().is_empty() {
+        true => PathBuf::from("."),
+        false => root.to_owned(),
+    };
+    let mut missing: Vec<OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&existing) {
+            Ok(canonical) => return Some((canonical, missing)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing.push(existing.file_name()?.to_owned());
+                existing = match existing.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+                    _ => PathBuf::from("."),
+                };
+            }
+            Err(_) => return None,
+        }
     }
 }
 
@@ -563,7 +585,7 @@ pub fn is_excluded(error: &io::Error) -> bool {
 pub struct Keep {
     /// Directories never deleted, nor let into, at any depth: the Source's
     /// root, and those that hold it.
-    pub protect: Vec<FileKey>,
+    pub protect: Vec<Identity>,
     /// With `-x`, the filesystem to stay on, once the root's is known: a
     /// directory on another is not gone into, nor deleted.
     pub device: std::sync::OnceLock<u64>,
@@ -574,7 +596,7 @@ pub struct Keep {
 }
 
 impl Keep {
-    pub fn protecting(protect: Vec<FileKey>) -> Self {
+    pub fn protecting(protect: Vec<Identity>) -> Self {
         Self {
             protect,
             ..Self::default()
@@ -1377,7 +1399,7 @@ mod tests {
         std::fs::create_dir_all(a.join("sub")).unwrap();
         std::fs::write(a.join("file"), "x").unwrap();
 
-        let identity = root_identity(a.join("sub").as_os_str(), false);
+        let identity = root_identity(a.join("sub").as_os_str(), false, false);
         assert!(identity.exists);
         assert_eq!(identity.chain[0], key_of(&a.join("sub")));
         assert_eq!(identity.chain[1], key_of(&a));
@@ -1389,10 +1411,13 @@ mod tests {
                 .into_os_string()
                 .into_vec()
         );
-        assert_eq!(identity.kernel, root_identity(a.as_os_str(), false).kernel);
+        assert_eq!(
+            identity.kernel,
+            root_identity(a.as_os_str(), false, false).kernel
+        );
 
         // A file's chain starts with the file.
-        let file = root_identity(a.join("file").as_os_str(), false);
+        let file = root_identity(a.join("file").as_os_str(), false, false);
         assert!(file.exists);
         assert_eq!(file.chain[0], key_of(&a.join("file")));
         assert_eq!(file.chain[1], key_of(&a));
@@ -1403,7 +1428,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let a = temp.path().join("a");
         std::fs::create_dir(&a).unwrap();
-        let identity = root_identity(a.join("new/deeper").as_os_str(), false);
+        let identity = root_identity(a.join("new/deeper").as_os_str(), false, false);
         assert!(!identity.exists);
         assert_eq!(identity.chain[0], key_of(&a));
         let canonical = std::fs::canonicalize(&a).unwrap().join("new/deeper");
@@ -1416,8 +1441,11 @@ mod tests {
         let a = temp.path().join("a");
         std::fs::create_dir(&a).unwrap();
         std::os::unix::fs::symlink(&a, temp.path().join("link")).unwrap();
-        let through = root_identity(temp.path().join("link").as_os_str(), false);
-        assert_eq!(through.chain, root_identity(a.as_os_str(), false).chain);
+        let through = root_identity(temp.path().join("link").as_os_str(), false, false);
+        assert_eq!(
+            through.chain,
+            root_identity(a.as_os_str(), false, false).chain
+        );
     }
 
     /// A root taken as an entry, as a SOURCE without a trailing slash is, is
@@ -1429,7 +1457,7 @@ mod tests {
         std::fs::create_dir(&a).unwrap();
         let link = temp.path().join("link");
         std::os::unix::fs::symlink(&a, &link).unwrap();
-        let itself = root_identity(link.as_os_str(), true);
+        let itself = root_identity(link.as_os_str(), true, false);
         assert!(itself.exists);
         assert_eq!(itself.chain[0], lstat_root(link.as_os_str()).unwrap().key());
         assert_eq!(itself.chain[1], key_of(temp.path()));
@@ -1584,7 +1612,7 @@ mod tests {
         std::fs::write(root.join("extra/loose"), "x").unwrap();
         let kept = root.join("extra/kept");
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let protect = [key_of(&kept)];
+        let protect = [key_of(&kept).into()];
         let opened = open_root(root.as_os_str()).unwrap();
 
         // At the top, or deeper down, the removal stops there.
@@ -1630,7 +1658,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir_all(root.join("extra/kept")).unwrap();
-        let protect = [key_of(&root.join("extra/kept"))];
+        let protect = [key_of(&root.join("extra/kept")).into()];
         let extra = root.join("extra");
         std::fs::set_permissions(&extra, std::fs::Permissions::from_mode(0o000)).unwrap();
         let opened = open_root(root.as_os_str()).unwrap();

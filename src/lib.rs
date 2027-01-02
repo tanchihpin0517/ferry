@@ -26,6 +26,7 @@ pub mod manifest;
 pub mod monitor;
 pub mod mux;
 pub mod names;
+pub mod nfs;
 pub mod owners;
 pub mod peer;
 pub mod pool;

@@ -74,9 +74,26 @@ run too: `ferry sync a/sub/ a` would delete the Source, and `ferry copy a/
 a/sub` copy it into itself. The two are compared as their kernel knows them,
 by device and inode, so a symlink or another spelling of the same directory
 is refused as well. The check is made again as the transfer goes, so that a
-mount that makes one appear inside the other stops it. Two hosts that share a
-network filesystem, such as NFS, are not compared yet: a DESTINATION on one
-inside a SOURCE on the other is not caught.
+mount that makes one appear inside the other stops it.
+
+Two hosts that share a NAS over NFS are checked the same, both on Linux:
+`ferry sync a:/nas/project/ b:/nas` is refused, wherever each has the NAS
+mounted. The two are compared there by their inodes and NFS file handles,
+which are the same on both. Where both are on NFS and a handle cannot be
+had, as from an old kernel, `sync` warns, and goes on. An overlap of two
+hosts is not caught:
+
+- on any other network filesystem, such as SMB, Lustre or WekaFS;
+- where either host runs macOS;
+- where one of the two hosts is the NAS itself, which has the files on its
+  own disk, not over NFS;
+- where the two mount the same files through different exports.
+
+Nor is a directory inside SOURCE that is mounted in DESTINATION, on one
+machine or two: `sync` deletes in it as in any other. The other way round,
+two NAS whose exports were given the same number, `fsid=` in
+`/etc/exports`, may be taken for one where SOURCE or DESTINATION is the
+exported directory itself: name a directory in it instead.
 
 `sync` asks before it deletes in `/`, in a home directory, or in a directory
 that holds one, such as `/home`, or `host:` alone, which is the home

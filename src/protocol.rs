@@ -105,7 +105,36 @@ pub struct FileKey {
     pub ino: u64,
 }
 
-/// What a server's root is, as its kernel knows it.
+/// A directory or file on NFS, as its server knows it: the same on every
+/// kernel that reaches it through the same export; see [`crate::nfs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsKey {
+    pub ino: u64,
+    /// Its file handle's type, and its bytes: no other's, even one's that is
+    /// made later with the same name and inode.
+    pub kind: i32,
+    pub handle: Vec<u8>,
+}
+
+/// What a root, or a directory that holds it, is told by on the other side,
+/// should it be met there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Identity {
+    /// Both servers run on one kernel, which knows it by this.
+    Kernel(FileKey),
+    /// They do not, and it is on NFS, which knows it by this.
+    Nfs(NfsKey),
+    /// They do not, and it is not on NFS: nothing on the other side is it.
+    NotThere,
+}
+
+impl From<FileKey> for Identity {
+    fn from(key: FileKey) -> Self {
+        Self::Kernel(key)
+    }
+}
+
+/// What a server's root is, as its kernel knows it, and NFS.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootIdentity {
     /// The running kernel, as it names its boot: two roots are compared by
@@ -120,6 +149,13 @@ pub struct RootIdentity {
     /// nearest first; for a root not there yet, from its nearest ancestor
     /// that is.
     pub chain: Vec<FileKey>,
+    /// Where the two servers may run on different kernels, what NFS knows
+    /// each of those by, in the same order, `None` for one not on NFS: two
+    /// roots on different kernels are compared by these alone.
+    pub nfs: Vec<Option<NfsKey>>,
+    /// The root, or that ancestor, is on NFS, and what NFS knows it, or a
+    /// directory above it, by could not be found.
+    pub untold: bool,
     /// The canonical home directories of the users the server acts for.
     pub homes: Vec<Vec<u8>>,
 }
@@ -129,11 +165,12 @@ pub struct RootIdentity {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Guard {
     /// For the Source: the Destination's root, which its scan must never
-    /// reach.
-    pub avoid: Vec<FileKey>,
+    /// reach; of one not there yet, its nearest ancestor that is, in which
+    /// it is to be made.
+    pub avoid: Vec<Identity>,
     /// For the Destination: the Source's root, then each directory above it,
     /// none of which it may delete, nor go into the Source's root.
-    pub protect: Vec<FileKey>,
+    pub protect: Vec<Identity>,
 }
 
 /// What a server is told as it goes on.
@@ -208,6 +245,9 @@ pub struct Hello {
     pub numeric_ids: bool,
     /// Delete what the Source does not have: `ferry sync`.
     pub delete: bool,
+    /// The other server may run on another kernel, as on another host: this
+    /// one says what NFS knows its root by too.
+    pub apart: bool,
     /// Go into no directory on another filesystem than the root's, neither
     /// to send it nor to delete in it: `-x`.
     pub one_file_system: bool,

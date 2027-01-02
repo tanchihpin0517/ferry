@@ -138,6 +138,7 @@ mod tests {
             modify_window: 0,
             numeric_ids: false,
             delete: false,
+            apart: false,
             one_file_system: false,
             rules: Vec::new(),
             delete_excluded: false,

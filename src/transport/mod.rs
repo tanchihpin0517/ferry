@@ -1724,7 +1724,7 @@ mod tests {
                 let welcome = Welcome {
                     socket: b"/nowhere".to_vec(),
                     port: None,
-                    root: crate::fsys::root_identity(temp.path().as_os_str(), false),
+                    root: crate::fsys::root_identity(temp.path().as_os_str(), false, false),
                 };
                 let mut sent =
                     start::framed(&protocol::encode(&protocol::Control::Welcome(welcome)).unwrap());
@@ -1748,6 +1748,7 @@ mod tests {
                     modify_window: 0,
                     numeric_ids: false,
                     delete: false,
+                    apart: false,
                     one_file_system: false,
                     rules: Vec::new(),
                     delete_excluded: false,

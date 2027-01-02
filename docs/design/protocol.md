@@ -618,7 +618,7 @@ before the pipes, and are not used again.
 | Message | From, to | What it says |
 |---|---|---|
 | `Hello` | client → server | the handshake; below |
-| `Welcome { socket, port, root }` | server → client | it takes the `Hello`: the socket a stream reaches, or the port and its secret instead, and what its root is, the kernel's boot, the root's canonical path, whether it is there, its device and inode and each directory's above it, and the homes of the users it acts for |
+| `Welcome { socket, port, root }` | server → client | it takes the `Hello`: the socket a stream reaches, or the port and its secret instead, and what its root is, the kernel's boot, the root's canonical path, whether it is there, its device and inode and each directory's above it, with `apart` what NFS knows each by too, and the homes of the users it acts for |
 | `Refused { reason }` | server → client | it refuses the `Hello`, and exits; the third variant, its reason alone, in every build |
 | `Proceed { guard, streams }` | client → server | it may go on: what it must never go into or delete, and how many streams come |
 | `Error { message }` | server → client, as its answer; peer → peer, on the stream | the sender failed, and stops |
@@ -642,6 +642,7 @@ goes in the answers, a server's on its control pipe as a report.
 | `modify_window` | how close two mtimes must be to count as the same |
 | `numeric_ids` | keep owners' numeric IDs, not mapped by name |
 | `delete` | delete what the Source does not have: `ferry sync` |
+| `apart` | the other server may run on another kernel: say what NFS knows the root by too |
 | `one_file_system` | go into no directory on another filesystem: `-x` |
 | `rules` | what the transfer leaves out: each rule whether it includes, and its pattern, in order |
 | `delete_excluded` | for the Destination of `sync`: delete what the rules leave out too |

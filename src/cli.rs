@@ -665,6 +665,7 @@ fn transfer(cli: &TransferArgs, matches: Option<&ArgMatches>, delete: bool) -> R
         modify_window: cli.modify_window,
         numeric_ids: cli.numeric_ids,
         delete,
+        apart: false,
         one_file_system: cli.one_file_system,
         rules: rules.clone(),
         delete_excluded: cli.delete_excluded,

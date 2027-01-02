@@ -383,10 +383,29 @@ compatibility turns out to matter, a compatibility shim can be added later.
   and in a dry run too: syncing a directory into one it holds would delete
   it. The same is checked as the transfer goes, so that a mount that makes
   one root appear inside the other stops the transfer: the Source's scan
-  never goes into the Destination's root, and the Destination never goes
-  into the Source's root, nor deletes it or a directory above it. Roots are
-  compared only when both servers run on the same kernel; two hosts that
-  share a network filesystem, such as NFS, are not compared, yet.
+  never goes into the Destination's root, nor, where it is yet to be made,
+  into the directory it goes in, and the Destination never goes
+  into the Source's root, nor deletes it or a directory above it. Devices
+  and inodes are compared only when both servers run on the same kernel.
+- **Two hosts that share a NAS over NFS are checked the same, on Linux.**
+  Where the two sides are at different places, each server also says what
+  NFS knows its root, and each directory above it, by: its inode and its
+  file handle, which `name_to_handle_at` gives anyone, the same on every
+  client of an export, and never another file's, nor the same name's once
+  it is made again. An inode alone does not do, as the root of every Btrfs
+  subvolume has the same, nor does the filesystem's ID, which is 0 on NFS. A
+  client keeps for a while what a name was, so each directory is asked for
+  anew, from the top, before the next is looked up in it, or another
+  host's change would be missed. During the transfer, a handle is asked for
+  only of a directory whose inode is one looked for. Where both roots are on
+  NFS and a handle cannot be had, `sync` warns, once, and goes on, as most
+  such roots are apart. Not caught: other network filesystems, whose handles
+  are their kernel's own or not had; macOS, which has no such call; a host
+  that is the NAS itself, whose files are not on NFS there; and one
+  directory through two exports, as the handle holds the export's ID. That
+  ID may be set by hand, `fsid=`, and two NAS given the same may have one
+  handle for the two exported directories themselves, which are then refused
+  though they are apart.
 - **A DESTINATION that sync would empty by mistake is asked about.** `sync`
   into `/`, into a home directory, or into a directory that holds one, such
   as `host:` alone, asks first; without a terminal it is refused unless
