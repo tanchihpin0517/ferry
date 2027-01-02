@@ -250,7 +250,7 @@ pipe 上的每筆記錄是長度（varint）加 postcard 編碼；一筆最多�
 
 | 編號 | pipe | 方向 | 攜帶 | 窗口 |
 |---|---|---|---|---|
-| 0 | control | 雙向 | `Beat`、`Ping` 與 `Pong`、`Stop`、`Look` 與 `Looked`、`Ended`、`NotStarted`、`Paused`、`Resumed`、`Awaiting` | 無 |
+| 0 | control | 雙向 | `Beat`、`Ping` 與 `Pong`、`Stop`、`Look` 與 `Looked`、`Ended`、`NotStarted`、`Unanswered`、`Paused`、`Resumed`、`Awaiting` | 無 |
 
 **control connection**
 
@@ -364,7 +364,8 @@ packet 是 `[type：1 個位元組][長度：4 個位元組，little-endian][pay
 | `Follow { compress }` | client → monitor，第一個 | 這條連線是連結，它的 pipe 以 `compress` 壓縮，若有 |
 | `Launch { id, what }` | client → monitor，第一個 | 啟動 `what`，以這條連線當它的輸入與輸出：`Server { sudo, port }`、`SudoCheck { asks }` 或 `Fixture { arguments }` |
 | `Ended { id, code, signal, said }` | monitor → client | `id` 怎麼結束，以及跑完就結束的，在標準錯誤說了什麼 |
-| `NotStarted { id, reason }` | monitor → client | `id` 啟動不了 |
+| `NotStarted { id, reason }` | monitor → client | `id` 沒有啟動，之後也不會：啟動不了，或 monitor 先被叫停，或它的連線先結束了 |
+| `Unanswered { id }` | client → monitor | 給 `id` 的連線還沒回應就結束了：`id` 若還沒啟動，就不要再啟動，monitor 會這樣回報 |
 | `Beat` | 雙向 | 對面還在，每 5 秒 |
 | `Ping { id }`、`Pong { id }` | client → monitor，回覆 | 往返時間 |
 | `Stop` | client → monitor | 停下它啟動的 |

@@ -121,7 +121,8 @@ pub enum New {
     /// and counts in none of them: the watcher.
     Lasting,
     /// A process: what carries connections, as `ssh`, or a worker on the
-    /// host, or a server on this machine.
+    /// host, or a server on this machine. Its `pid` is 0 where it is yet to
+    /// be started, as on a host: the core knows it by its scope alone.
     Process { pid: u32, role: Role },
     /// Anything else that ends with what it is under: a connection, a
     /// listener.
@@ -424,6 +425,9 @@ pub struct Core {
     actions: Vec<Action>,
     /// When a stop was last asked, for a second Ctrl-C to force the end.
     asked: Option<Instant>,
+    /// A stop was asked, by the user, or, on a host, by the client: what is
+    /// opened from then on is told to stop too.
+    stopped: bool,
     /// Since when something is waited for to end, and whether that was said.
     awaiting: Option<(Instant, bool)>,
     /// When the grace of a host that lost its connection runs out.
@@ -475,6 +479,7 @@ impl Core {
             }),
             actions: Vec::new(),
             asked: None,
+            stopped: false,
             awaiting: None,
             grace: None,
             over: false,
@@ -508,7 +513,8 @@ impl Core {
     }
 
     /// Opens a scope under `parent`. Under one already ending, it ends at
-    /// once, as it would have with it.
+    /// once, as it would have with it; and once a stop was asked, it is told
+    /// to stop, as it would have been then.
     pub fn open(&mut self, parent: ScopeId, new: New, now: Instant) -> ScopeId {
         let what = match new {
             New::Host => What::Host {
@@ -549,6 +555,10 @@ impl Core {
         self.scopes[parent.0].children.push(id);
         if let Some(reason) = self.scopes[parent.0].ending.clone() {
             self.end(id, reason, now);
+        }
+        if self.stopped {
+            self.end(id, Reason::Stopped, now);
+            self.stop_all(id, now);
         }
         id
     }
@@ -1000,8 +1010,10 @@ impl Core {
     }
 
     /// On a host: the client said to stop. What the monitor started is sent
-    /// SIGTERM, and waited for; its link stays.
+    /// SIGTERM, and waited for; its link stays. What is opened after ends
+    /// at once.
     pub fn stop(&mut self, now: Instant) {
+        self.stopped = true;
         let children = self.scopes[ROOT.0].children.clone();
         for child in children {
             if matches!(
@@ -1019,6 +1031,7 @@ impl Core {
 
     fn ask_to_stop(&mut self, now: Instant) {
         self.asked = Some(now);
+        self.stopped = true;
         if self.scopes[ROOT.0].ending.is_none() {
             self.end(ROOT, Reason::Stopped, now);
         } else {
@@ -1171,6 +1184,12 @@ impl Core {
             What::Worker { lasting: true, .. } if !at_once => self.close(scope),
             // Nor has a server whose streams are not there yet.
             What::Worker { joined: false, .. } if !at_once => self.close(scope),
+            // What carried a lost host's connections is killed at once, and
+            // not waited for, as what was there when it was lost is.
+            What::Process {
+                role: Role::Carrier | Role::Channel | Role::Stream { .. },
+                ..
+            } if at_once => self.kill_unwaited(scope),
             // One that got through to nothing ends with no connection.
             What::Process {
                 through: false,

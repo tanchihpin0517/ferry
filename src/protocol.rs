@@ -379,6 +379,12 @@ pub enum Monitor {
     },
     /// `id` could not be started, and why.
     NotStarted { id: u32, reason: String },
+    /// To the monitor: the connection to start `id` on ended, or broke,
+    /// before `id` answered on it, so that the client cannot tell whether
+    /// the monitor was asked to. Should it not have been, it says so, as
+    /// [`Monitor::NotStarted`], and starts no `id` any more; else it says how
+    /// `id` ends, as ever.
+    Unanswered { id: u32 },
     /// Both ways on the connection the client follows the monitor by, every
     /// [`crate::monitor::BEAT`]: the far end is there. Once nothing came for
     /// [`crate::monitor::SILENCE`], it is taken for lost.

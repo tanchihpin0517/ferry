@@ -15,6 +15,18 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 
 ## [Unreleased]
 
+### Fixed
+
+- **Ctrl-C as a transfer starts no longer leaves Ferry waiting.** Pressed in
+  the moment a server was being started on a host, it could miss that
+  server: Ferry then ended only after 30 seconds, and now and then not
+  until a second Ctrl-C. A connection to a server lost in that moment, with
+  no Ctrl-C, did the same. Ferry now ends at once.
+- **A host that loses its connection as a server is being started on it
+  ends that server as any other:** it is given 30 seconds to stop, and then
+  killed. Before, it was told to stop, and not waited for: one that did not,
+  as it was suspended, was left there.
+
 ## [0.25.0] - 2027-01-02
 
 ### Changed

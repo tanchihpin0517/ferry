@@ -2344,22 +2344,20 @@ fn reach(socket: &str) -> std::os::unix::net::UnixStream {
     connection
 }
 
-/// Follows the monitor at `socket`, and has it start a server, as `id`:
-/// the link, the server's connection, and the server's process ID, once the
-/// monitor has started it.
+/// Follows the monitor at `socket`: the link.
 #[cfg(target_os = "linux")]
-fn follow_and_launch(
-    monitor: &std::process::Child,
-    socket: &str,
-) -> (
-    std::os::unix::net::UnixStream,
-    std::os::unix::net::UnixStream,
-    String,
-) {
-    use ferry::protocol::{self, Launch, Monitor};
-    use std::time::{Duration, Instant};
+fn follow(socket: &str) -> std::os::unix::net::UnixStream {
+    use ferry::protocol::{self, Monitor};
     let mut following = reach(socket);
     protocol::send(&mut following, &Monitor::Follow { compress: None }).unwrap();
+    following
+}
+
+/// Asks the monitor at `socket`, followed already, to start a server, as 0:
+/// the server's connection.
+#[cfg(target_os = "linux")]
+fn launch(socket: &str) -> std::os::unix::net::UnixStream {
+    use ferry::protocol::{self, Launch, Monitor};
     let mut launched = reach(socket);
     protocol::send(
         &mut launched,
@@ -2372,6 +2370,55 @@ fn follow_and_launch(
         },
     )
     .unwrap();
+    launched
+}
+
+/// Waits for `monitor` to end, `limit` at most: how long it took.
+#[cfg(target_os = "linux")]
+fn ends_within(
+    monitor: &mut std::process::Child,
+    limit: std::time::Duration,
+) -> std::time::Duration {
+    let waiting = std::time::Instant::now();
+    while monitor.try_wait().unwrap().is_none() {
+        if waiting.elapsed() > limit {
+            let _ = monitor.kill();
+            let _ = monitor.wait();
+            panic!("the monitor stayed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    waiting.elapsed()
+}
+
+/// Whether the process `pid` is gone within `limit`.
+#[cfg(target_os = "linux")]
+fn gone_within(pid: &str, limit: std::time::Duration) -> bool {
+    let waiting = std::time::Instant::now();
+    while !is_gone(pid) {
+        if waiting.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    true
+}
+
+/// Follows the monitor at `socket`, and has it start a server, as 0:
+/// the link, the server's connection, and the server's process ID, once the
+/// monitor has started it.
+#[cfg(target_os = "linux")]
+fn follow_and_launch(
+    monitor: &std::process::Child,
+    socket: &str,
+) -> (
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+    String,
+) {
+    use std::time::{Duration, Instant};
+    let following = follow(socket);
+    let launched = launch(socket);
     let waiting = Instant::now();
     let server = loop {
         // Once it runs the server, and takes its signals: before, a SIGTERM
@@ -2463,6 +2510,111 @@ fn a_monitor_told_to_stop_ends_what_it_started_and_stays() {
     assert!(monitor.try_wait().unwrap().is_none(), "the monitor ended");
     let _ = monitor.kill();
     let _ = monitor.wait();
+    drop(launched);
+}
+
+/// Told to stop, the monitor stops what it has started though its core is
+/// not told of it yet, here as that waits 5 s: whichever it hears of first,
+/// nothing it started is missed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_monitor_told_to_stop_ends_what_it_is_only_starting() {
+    use ferry::protocol::Monitor;
+    let (mut monitor, _said, socket) = monitor_with("30", &[("FERRY_TEST_STALL", "launched")]);
+    let (mut following, launched, server) = follow_and_launch(&monitor, &socket);
+    send_link(&mut following, &Monitor::Stop);
+    // It is waited for from the stop on, which is said past a second.
+    assert_eq!(
+        next_said(&mut following),
+        Monitor::Awaiting { ids: vec![0] }
+    );
+    assert_eq!(
+        next_said(&mut following),
+        Monitor::Ended {
+            id: 0,
+            code: Some(128 + libc::SIGTERM),
+            signal: None,
+            said: Vec::new(),
+        }
+    );
+    assert!(is_gone(&server));
+    let _ = monitor.kill();
+    let _ = monitor.wait();
+    drop(launched);
+}
+
+/// Once told to stop, the monitor starts nothing more, as what the client
+/// asked for before it was stopped may come after: it says so, and stays.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_monitor_told_to_stop_starts_nothing_more() {
+    use ferry::protocol::Monitor;
+    let (mut monitor, _said, socket) = monitor_here("30");
+    let mut following = follow(&socket);
+    send_link(&mut following, &Monitor::Stop);
+    // Answered in turn: it has heard the stop then.
+    send_link(&mut following, &Monitor::Ping { id: 7 });
+    assert_eq!(next_said(&mut following), Monitor::Pong { id: 7 });
+    let launched = launch(&socket);
+    assert_eq!(
+        next_said(&mut following),
+        Monitor::NotStarted {
+            id: 0,
+            reason: "stopped, as asked".to_owned(),
+        }
+    );
+    assert!(children_of(&monitor.id().to_string(), " server ").is_empty());
+    assert!(monitor.try_wait().unwrap().is_none(), "the monitor ended");
+    let _ = monitor.kill();
+    let _ = monitor.wait();
+    drop(launched);
+}
+
+/// Something the monitor started that ends before its core is told of it,
+/// here as that waits 5 s, is known to have ended: the monitor, its link
+/// lost, waits for nothing, and ends at once, not after the grace.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_monitor_waits_for_nothing_that_ended_before_it_was_counted() {
+    use ferry::protocol::Monitor;
+    use std::time::Duration;
+    let (mut monitor, _said, socket) = monitor_with("30", &[("FERRY_TEST_STALL", "launched")]);
+    let (mut following, launched, server) = follow_and_launch(&monitor, &socket);
+    // SAFETY: a signal to the test's own server.
+    unsafe { libc::kill(server.parse().unwrap(), libc::SIGKILL) };
+    assert_eq!(
+        next_said(&mut following),
+        Monitor::Ended {
+            id: 0,
+            code: None,
+            signal: Some(libc::SIGKILL),
+            said: Vec::new(),
+        }
+    );
+    drop(following);
+    let took = ends_within(&mut monitor, Duration::from_secs(60));
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    drop(launched);
+}
+
+/// Its link lost before its core is told of what it started, here as that
+/// waits 5 s, the monitor still gives it the grace, and kills it: here a
+/// server that is stopped, as by SIGSTOP, which nothing else would end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_monitor_that_lost_its_link_ends_what_it_is_only_starting() {
+    use std::time::Duration;
+    let (mut monitor, _said, socket) = monitor_with("8", &[("FERRY_TEST_STALL", "launched")]);
+    let (following, launched, server) = follow_and_launch(&monitor, &socket);
+    // SAFETY: a signal to the test's own server.
+    let signal = |signal| unsafe { libc::kill(server.parse().unwrap(), signal) };
+    signal(libc::SIGSTOP);
+    drop(following);
+    ends_within(&mut monitor, Duration::from_secs(60));
+    let ended = gone_within(&server, Duration::from_secs(10));
+    // Left behind, it would stay for ever.
+    signal(libc::SIGKILL);
+    assert!(ended, "the server, {server}, stayed, stopped");
     drop(launched);
 }
 
