@@ -67,7 +67,7 @@ in parallel:
 | symlink target | as it is read |
 | link count | of a file |
 | device number | of a device |
-| exit status | 0, 23, 24, or an error: which error is not compared, rsync's 3, refusing what it was given, being Ferry's 1 |
+| exit status | 0, 23, 24, or an error: which error is not compared, rsync's 3, refusing what it was given, being Ferry's 1; of a dry run before each run too, for `copy` in the first of the two ways alone |
 | entries deleted | for `sync`, each run's, and its dry run's before it: rsync's `Number of deleted files`, from `--stats`, against the `deleted` line of Ferry's summary, and its dry run's `to delete` |
 
 What else each says on the way, messages, warnings and progress, is not

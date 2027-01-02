@@ -368,7 +368,9 @@ compatibility turns out to matter, a compatibility shim can be added later.
   does not have, and deletes them then, before anything of that directory
   is made, keeping nothing of it.
 - **`ferry sync --dry-run` lists what would be deleted**, as well as what
-  would be transferred, in manifest order.
+  would be transferred, in manifest order. What a run would keep, or fail,
+  a dry run warns of, or fails, the same, and exits with the same status, as
+  rsync's does, as far as it can be known without changing anything.
 - **SOURCE and DESTINATION may not overlap.** Each server tells the client
   what its root is, as its kernel knows it: its device and inode, and those
   of each directory above it. A DESTINATION that is SOURCE, is inside it, or

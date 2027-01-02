@@ -256,13 +256,13 @@ fn a_dry_run_lists_a_directory_a_file_replaces_and_changes_nothing() {
     let said = String::from_utf8_lossy(&dry.stderr);
     assert!(said.contains("\n   to delete 3 entries\n"), "{said}");
     assert_eq!(paths(&destination), before);
-    // `copy` deletes nothing, so lists no deleting.
+    // `copy` deletes nothing, so lists no deleting, and fails the file.
     let dry = ferry(
         "copy",
         &[Path::new("--dry-run"), &contents(&source), &destination],
     );
-    succeeds(&dry);
-    assert_eq!(String::from_utf8_lossy(&dry.stdout), "name\n");
+    assert_eq!(dry.status.code(), Some(23));
+    assert_eq!(String::from_utf8_lossy(&dry.stdout), "");
 
     let ran = ferry("sync", &[progress, &contents(&source), &destination]);
     succeeds(&ran);

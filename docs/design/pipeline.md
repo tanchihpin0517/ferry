@@ -558,7 +558,14 @@ the [figure in Scan](#1-scan).
   directory and of the extras a run would keep, are the stat threads'; so
   is going into each directory a run of `sync` would delete, and each a
   run would replace, to count what it holds, a level at a time, as the
-  deleters would go, but deleting nothing.
+  deleters would go, but deleting nothing. What keeps a directory from
+  going, as what the rules leave out in it, is found there by the same rules
+  as a run's deletion, and given to the decider as the same error, which so
+  says the same of it, warns, fails or stops, as in a run; only then is the
+  directory gone through once more, in order, for what in it would go, which
+  is listed instead. An entry in whose way it is fails as one that could not
+  be compared does, and so does, for `copy`, one in whose way a directory
+  with anything in it is.
   A batch's files are asked for as the decider takes it, where the
   comparison found its directory, and take their names once the batch is
   made. It takes no more batches while 100,000 files it asked for have not

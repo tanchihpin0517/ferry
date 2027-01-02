@@ -279,6 +279,8 @@ fn snapshot(root: &Path, ran_from: i64) -> BTreeMap<Vec<u8>, Found> {
 struct Ran {
     /// Each run's exit status, as 0, 23, 24, or an error.
     statuses: Vec<String>,
+    /// Its dry runs', before them.
+    dry_statuses: Vec<String>,
     /// For `sync`, how many entries each run said it would delete, as a dry
     /// run, and then that it deleted, if it said.
     deleted: Vec<Option<u64>>,
@@ -351,7 +353,7 @@ fn run(tool: &str, work: &Path, case: Case, setup: Setup, then: Option<Setup>) -
     );
     setup(&source, &destination);
     settle(work);
-    let mut statuses = Vec::new();
+    let (mut statuses, mut dry_statuses) = (Vec::new(), Vec::new());
     let mut deleted = Vec::new();
     let mut said = String::new();
     let runs = if then.is_some() { 2 } else { 1 };
@@ -359,7 +361,11 @@ fn run(tool: &str, work: &Path, case: Case, setup: Setup, then: Option<Setup>) -
         if attempt == 1 {
             then.unwrap()(&source, &destination);
         }
-        let dry_runs: &[bool] = if case.sync { &[true, false] } else { &[false] };
+        // A `copy`'s, which deletes nothing, once of the ways.
+        let dry_runs: &[bool] = match case.sync || case.ferry.is_empty() {
+            true => &[true, false],
+            false => &[false],
+        };
         for &dry_run in dry_runs {
             // Each tool is given SOURCE as the other is.
             let slash = case.slash.unwrap_or_else(|| source.is_dir());
@@ -413,9 +419,12 @@ fn run(tool: &str, work: &Path, case: Case, setup: Setup, then: Option<Setup>) -
                     number_after(&stderr, "   deleted   ")
                 });
             }
+            let status = class(output.status.code());
             // What a dry run lists is each tool's own.
-            if !dry_run {
-                statuses.push(class(output.status.code()));
+            if dry_run {
+                dry_statuses.push(status);
+            } else {
+                statuses.push(status);
                 said.push_str(&stdout);
                 said.push_str(&stderr);
             }
@@ -423,6 +432,7 @@ fn run(tool: &str, work: &Path, case: Case, setup: Setup, then: Option<Setup>) -
     }
     Ran {
         statuses,
+        dry_statuses,
         deleted,
         said,
         tree: BTreeMap::new(),
@@ -507,6 +517,12 @@ impl Both {
             lines.push(format!(
                 "exit: rsync {:?}, ferry {:?}",
                 self.rsync.statuses, self.ferry.statuses
+            ));
+        }
+        if self.rsync.dry_statuses != self.ferry.dry_statuses {
+            lines.push(format!(
+                "a dry run's exit: rsync {:?}, ferry {:?}",
+                self.rsync.dry_statuses, self.ferry.dry_statuses
             ));
         }
         if self.rsync.deleted != self.ferry.deleted {

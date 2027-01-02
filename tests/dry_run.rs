@@ -384,3 +384,174 @@ fn a_null_separated_listing_is_exact() {
     wanted.push(0);
     assert_eq!(listed, wanted);
 }
+
+/// Every path under `root`, sorted, a directory's with a `/` after it.
+fn paths(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut waiting = vec![root.to_path_buf()];
+    while let Some(directory) = waiting.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            let directory = path.symlink_metadata().unwrap().is_dir();
+            let name = path.strip_prefix(root).unwrap().display();
+            found.push(format!("{name}{}", if directory { "/" } else { "" }));
+            if directory {
+                waiting.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Where a run keeps, or fails, what is in an entry's way, or extra, a dry
+/// run says so with the same words, exits with the same status, and lists
+/// what the run then deletes, and no more, having changed nothing.
+#[test]
+fn a_dry_run_fails_and_keeps_what_a_run_does() {
+    struct Case {
+        what: &'static str,
+        args: &'static [&'static str],
+        source: &'static [&'static str],
+        destination: &'static [&'static str],
+        /// The listing, and the exit status.
+        listed: &'static str,
+        status: i32,
+    }
+    let cases = [
+        Case {
+            what: "copy, a full directory in a file's way",
+            args: &["copy"],
+            source: &["x", "zz"],
+            destination: &["x/a"],
+            listed: "zz\n",
+            status: 23,
+        },
+        Case {
+            what: "copy, an empty directory in a file's way",
+            args: &["copy"],
+            source: &["x"],
+            destination: &["x/"],
+            listed: "x\n",
+            status: 0,
+        },
+        Case {
+            what: "copy, a full directory where SOURCE, a file, goes",
+            args: &["copy", "file"],
+            source: &["x"],
+            destination: &["x/a"],
+            listed: "",
+            status: 23,
+        },
+        Case {
+            what: "sync, a directory in a file's way",
+            args: &["sync"],
+            source: &["x"],
+            destination: &["x/a", "x/b/c"],
+            listed: "deleting x/\nx\n",
+            status: 0,
+        },
+        Case {
+            what: "sync, one the rules keep in a file's way",
+            args: &["sync", "--exclude=*.o"],
+            source: &["x", "zz"],
+            destination: &["x/keep.o", "x/gone", "x/b/c"],
+            listed: "deleting x/b/\ndeleting x/gone\nzz\n",
+            status: 23,
+        },
+        Case {
+            what: "sync, extras the rules keep, and one they do not",
+            args: &["sync", "--exclude=*.o"],
+            source: &["zz"],
+            destination: &["old/a/keep.o", "old/a/gone", "old/b/c", "old-er/d", "zz"],
+            listed: "deleting old/a/gone\ndeleting old/b/\ndeleting old-er/\n",
+            status: 0,
+        },
+        Case {
+            what: "sync, an extra too deep to delete",
+            args: &["sync"],
+            source: &["zz"],
+            destination: &["old/1/2/3/4/5/f", "old/1/b", "old/c/d"],
+            listed: "deleting old/1/b\ndeleting old/c/\nzz\n",
+            status: 23,
+        },
+    ];
+    let said = |output: &Output| {
+        let mut lines: Vec<String> = stderr(output)
+            .lines()
+            .filter(|line| line.contains("cannot ") || line.contains("warning: "))
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    for case in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let (source, destination) = (temp.path().join("source"), temp.path().join("destination"));
+        for (root, tree) in [(&source, case.source), (&destination, case.destination)] {
+            fs::create_dir(root).unwrap();
+            for path in tree {
+                let path = root.join(path);
+                if path.to_str().unwrap().ends_with('/') {
+                    fs::create_dir_all(path).unwrap();
+                } else {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, "x").unwrap();
+                }
+            }
+        }
+        let same = |path: &str| case.source.contains(&path) && case.destination.contains(&path);
+        if same("zz") {
+            same_mtime(&source.join("zz"), &destination.join("zz"));
+        }
+        // The listing is of the entries: the root's own line is left out.
+        let (command, file) = (case.args[0], case.args.get(1) == Some(&"file"));
+        let from = if file {
+            source.join("x")
+        } else {
+            contents(&source)
+        };
+        let run = |dry: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ferry"))
+                .arg(command)
+                .arg("--no-ui")
+                .args(case.args[1..].iter().filter(|arg| **arg != "file"))
+                .args(dry)
+                .args([&from, &destination])
+                .env("FERRY_TEST_REMOVE_DEPTH", "4")
+                .output()
+                .unwrap()
+        };
+        let before = paths(&destination);
+        let dry = run(&["--dry-run"]);
+        let listing: String = stdout(&dry)
+            .lines()
+            .filter(|line| *line != ".")
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let what = format!("{}:\n{listing}{}", case.what, stderr(&dry));
+        assert_eq!(listing, case.listed, "{what}");
+        assert_eq!(dry.status.code(), Some(case.status), "{what}");
+        assert_eq!(paths(&destination), before, "{what}");
+
+        let real = run(&[]);
+        assert_eq!(real.status.code(), Some(case.status), "{what}");
+        assert_eq!(said(&real), said(&dry), "{what}");
+        let after = paths(&destination);
+        let deleted: Vec<&str> = listing
+            .lines()
+            .filter_map(|line| line.strip_prefix("deleting "))
+            .collect();
+        let listed = |path: &str| {
+            deleted
+                .iter()
+                .any(|of| path == *of || of.ends_with('/') && path.starts_with(of))
+        };
+        for path in &before {
+            let kept = after.contains(path);
+            let replaced =
+                path.ends_with('/') && after.contains(&path.trim_end_matches('/').into());
+            assert!(kept != (listed(path) || replaced), "{path}: {what}");
+        }
+    }
+}
