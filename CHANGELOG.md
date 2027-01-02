@@ -26,8 +26,16 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   and the run then failed, or kept it.
 - **`Compression yes` in `~/.ssh/config` no longer slows Ferry down.** Ferry
   compresses what it sends itself, and has `ssh` not do it again on one
-  core: 256 MiB at 1 Gbit/s took 7.5 s with it, and takes 2.4 s. A ControlMaster of yours that is up already keeps what it
-  has.
+  core: 256 MiB at 1 Gbit/s took 7.5 s with it, and takes 2.4 s. A
+  ControlMaster of yours that is up already keeps what it has.
+- **Ferry's own SSH connection prefers `aes128-gcm@openssh.com`,** about
+  twice as fast as OpenSSH's first choice: on a simulated link with no
+  limit, 1 GiB went at 963 MB/s, where it went at 490. The other ciphers
+  stay, for a host without it. It is left alone where `Ciphers` is set, by
+  you or the system, on a ControlMaster of yours, and where this machine's
+  processor has no AES instructions. Should a host's have none, it may be
+  slower there: `Ciphers -aes128-gcm@openssh.com` in `~/.ssh/config` turns
+  it off.
 
 ### Fixed
 
