@@ -1035,7 +1035,8 @@ had. So it is when the process is interrupted: each directory let into is
 registered as it is, as a temporary file is as it is made, and what ends
 the process first removes the temporary files, then gives the permissions
 back, the deepest directory first, as after them nothing more could be
-removed. A transfer that fails as the process is interrupted undoes either
+removed. Another directory come to its path meanwhile, as its device and
+inode tell, is left as it is, either way. A transfer that fails as the process is interrupted undoes either
 before that, or leaves it to that: never one while the other is under way.
 Only a process killed outright leaves them as they are. What the
 Destination keeps of directories so stays as small as the directories

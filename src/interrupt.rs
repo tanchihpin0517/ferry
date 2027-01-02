@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::fsys;
+use crate::protocol::FileKey;
 use crate::transport::child::{Child, Handle, Signal};
 
 const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
@@ -118,8 +119,14 @@ pub enum Reached {
     /// By its own descriptor, which whoever works in it holds.
     Open(Arc<OwnedFd>),
     /// By its path under an open root, never through a symlink: for the
-    /// many there may be at once, more than there are descriptors.
-    Under(Arc<OwnedFd>, Vec<u8>),
+    /// many there may be at once, more than there are descriptors. Another
+    /// directory at that path since, as `key` tells, is not it, and is left
+    /// as it is.
+    Under {
+        root: Arc<OwnedFd>,
+        path: Vec<u8>,
+        key: FileKey,
+    },
 }
 
 impl Reached {
@@ -127,7 +134,7 @@ impl Reached {
     fn depth(&self) -> usize {
         match self {
             Self::Open(_) => 0,
-            Self::Under(_, path) => 1 + path.iter().filter(|&&byte| byte == b'/').count(),
+            Self::Under { path, .. } => 1 + path.iter().filter(|&&byte| byte == b'/').count(),
         }
     }
 
@@ -135,12 +142,16 @@ impl Reached {
     fn give_back(&self, mode: u32) {
         let _ = match self {
             Self::Open(directory) => fsys::set_mode(&**directory, mode),
-            Self::Under(root, path) => {
-                fsys::open_under(&**root, path).and_then(|opened| fsys::set_mode(&opened, mode))
-            }
+            Self::Under { root, path, key } => fsys::open_under(&**root, path).and_then(|opened| {
+                match fsys::fstat(&opened)?.key() == *key {
+                    true => fsys::set_mode(&opened, mode),
+                    false => Ok(()),
+                }
+            }),
         };
     }
 }
+
 /// What runs before the process exits, by registration.
 type Runs = Vec<(u64, fn())>;
 
@@ -759,7 +770,11 @@ mod tests {
         let enter = |parent: &Arc<OwnedFd>, name: &[u8], path: &[u8]| {
             let_in(
                 || fsys::open_directory_to_work_in(&**parent, name),
-                |_| Reached::Under(Arc::clone(&root), path.to_vec()),
+                |opened| Reached::Under {
+                    root: Arc::clone(&root),
+                    path: path.to_vec(),
+                    key: fsys::fstat(opened).unwrap().key(),
+                },
             )
             .unwrap()
         };
@@ -774,6 +789,25 @@ mod tests {
         set(&outer, 0o710);
         registered.unwrap().disarm();
         assert_eq!(mode(&outer), 0o710);
+
+        // Another directory at its path since is not it: left as it is,
+        // whether the work failed or the process was interrupted.
+        let moved = temp.path().join("moved");
+        for interrupted in [false, true] {
+            set(&outer, 0o500);
+            let registered = enter(&root, b"outer", b"outer").1.unwrap();
+            std::fs::rename(&outer, &moved).unwrap();
+            std::fs::create_dir(&outer).unwrap();
+            set(&outer, 0o711);
+            if interrupted {
+                give_back(HashMap::from([(registered.id, registered.take().unwrap())]));
+            } else {
+                drop(registered);
+            }
+            assert_eq!(mode(&outer), 0o711, "interrupted {interrupted}");
+            std::fs::remove_dir(&outer).unwrap();
+            std::fs::rename(&moved, &outer).unwrap();
+        }
 
         // As the cleanup does, of these alone: other tests have their own.
         set(&inner, 0o400);
