@@ -43,6 +43,7 @@ pub mod source;
 pub mod stage;
 pub mod status;
 pub mod stop;
+pub mod terminal;
 #[cfg(test)]
 mod test_support;
 pub mod testkit;

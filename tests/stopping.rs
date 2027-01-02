@@ -3,7 +3,8 @@
 //! or asking in the terminal, and asks for `sudo`'s password. The first
 //! stops it, nothing is asked again, and the terminal's echo is back. Each
 //! Ferry here runs in a terminal of its own, a pseudo-terminal, over a fake
-//! `ssh`, as in `tests/remote.rs`.
+//! `ssh`, as in `tests/remote.rs`; some in the background of a shell there,
+//! as with `ferry … &`.
 #![allow(
     clippy::disallowed_methods,
     reason = "a test starts threads as it likes"
@@ -28,9 +29,10 @@ const PATIENCE: Duration = Duration::from_secs(15);
 /// A fake `ssh`, which runs what it is given here. `FAKE_STUCK` names what
 /// hangs: `-G`, `-O`, `-N`, `unconfigured`, the `-G` that reads no
 /// configuration, to see whether the ciphers are `ssh`'s own, `path`, the
-/// `-G` that says where a master's socket is, or `ask`, which has a quiet login refused, and
-/// the one that may ask turn the echo off, ask, and wait. Each that hangs
-/// writes its process ID to `stuck`.
+/// `-G` that says where a master's socket is, or `ask`, which has a quiet
+/// login refused, and the one that may ask turn the echo off, ask, and wait.
+/// Each that hangs writes its process ID to `stuck`. With `refused`, both
+/// logins are, and nothing is asked.
 const SSH: &str = r#"#!/bin/sh
 what=session; quiet=; unconfigured=; path=
 for word in "$@"; do
@@ -53,9 +55,12 @@ case "$what" in
         fi
         echo 'ciphers chacha20-poly1305@openssh.com,aes128-gcm@openssh.com'
         exit 0 ;;
-    -O) [ "$FAKE_STUCK" != -N ] && [ "$FAKE_STUCK" != ask ]; exit ;;
+    -O) case "$FAKE_STUCK" in -N|ask|refused) exit 1 ;; *) exit 0 ;; esac ;;
     -N)
-        if [ -n "$quiet" ]; then echo "Permission denied" >&2; exit 255; fi
+        if [ -n "$quiet" ] || [ "$FAKE_STUCK" = refused ]; then
+            echo "Permission denied" >&2
+            exit 255
+        fi
         stty -echo < /dev/tty
         printf 'login code: ' > /dev/tty
         stick ;;
@@ -124,6 +129,22 @@ impl Ferry {
 
     /// As [`Ferry::start`], with `environment` set.
     fn start_with(stuck: &str, options: &[&str], environment: &[(&str, &str)]) -> Self {
+        Self::start_in(false, stuck, options, environment)
+    }
+
+    /// As [`Ferry::start`], in the background of a shell, which has the
+    /// terminal: `child` is the shell, which ends as Ferry does, and waits
+    /// for one stopped for ever.
+    fn start_in_background(stuck: &str, options: &[&str], environment: &[(&str, &str)]) -> Self {
+        Self::start_in(true, stuck, options, environment)
+    }
+
+    fn start_in(
+        background: bool,
+        stuck: &str,
+        options: &[&str],
+        environment: &[(&str, &str)],
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path();
         for directory in ["home", "source", "bin"] {
@@ -133,7 +154,19 @@ impl Ferry {
         program(&path.join("ssh"), SSH);
         program(&path.join("bin/sudo"), SUDO);
         let (terminal, theirs) = terminal();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ferry"));
+        let ferry = env!("CARGO_BIN_EXE_ferry");
+        let mut command = Command::new(if background { "sh" } else { ferry });
+        if background {
+            // With `-m`, as an interactive shell: a job has a process group
+            // of its own. `wait` may return for one only stopped.
+            let script = r#"set -m
+"$@" &
+ferry=$!
+echo $ferry > "$FAKE_DIR/ferry"
+while wait $ferry; status=$?; kill -0 $ferry 2>/dev/null; do sleep 0.1; done
+exit $status"#;
+            command.args(["-c", script, "sh", ferry]);
+        }
         command
             .args(["copy", "--no-ui", "--remote-ferry"])
             .arg(env!("CARGO_BIN_EXE_ferry"))
@@ -186,8 +219,16 @@ impl Ferry {
             child,
             terminal,
             shown,
-            what: format!("{stuck} {options:?}"),
+            what: format!("{stuck} {options:?}, background {background}"),
         }
+    }
+
+    /// Ferry's own process, which a shell may have started.
+    fn ferry(&self) -> Pid {
+        fs::read_to_string(self.temp.path().join("ferry"))
+            .ok()
+            .and_then(|pid| Pid::from_raw(pid.trim().parse().ok()?))
+            .unwrap_or(Pid::from_child(&self.child))
     }
 
     fn shown(&self) -> String {
@@ -217,6 +258,7 @@ impl Ferry {
         while !done(self) {
             if started.elapsed() > limit {
                 let shown = self.shown();
+                let _ = kill_process(self.ferry(), Signal::KILL);
                 let _ = self.child.kill();
                 let _ = self.child.wait();
                 for pid in self.stuck() {
@@ -255,7 +297,7 @@ impl Ferry {
         match by {
             By::CtrlC => self.types("\x03"),
             By::Terminate => {
-                kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
+                kill_process(self.ferry(), Signal::TERM).unwrap();
             }
         }
         let status = self.ended(Duration::from_secs(6));
@@ -413,4 +455,36 @@ fn it_stops_while_sudos_password_is_checked() {
         ferry.stops(by);
         assert_eq!(ferry.shown().matches("[sudo]").count(), 1);
     });
+}
+
+/// In the background of a shell, which has the terminal, a login that fails
+/// ends Ferry, which says why: putting the terminal's settings back would
+/// stop it instead, by SIGTTOU, until it is brought back.
+#[test]
+fn a_login_refused_in_the_background_ends_it() {
+    let mut ferry = Ferry::start_in_background("refused", &[], &[]);
+    let status = ferry.ended(PATIENCE);
+    let shown = ferry.shown();
+    assert_eq!(status.code(), Some(1), "{shown}");
+    assert!(shown.contains("Permission denied"), "{shown}");
+}
+
+/// A transfer that needs nothing typed is done there as anywhere.
+#[test]
+fn a_transfer_in_the_background_is_done() {
+    let mut ferry = Ferry::start_in_background("", &[], &[]);
+    let status = ferry.ended(PATIENCE);
+    assert!(status.success(), "{}", ferry.shown());
+    assert!(ferry.temp.path().join("destination/file").exists());
+}
+
+/// SIGTERM ends one under way there.
+#[test]
+fn it_stops_in_the_background() {
+    let late = [("FERRY_TEST_STALL", "follow")];
+    let mut ferry = Ferry::start_in_background("", &[], &late);
+    ferry.until("it copies", PATIENCE, |ferry| {
+        ferry.temp.path().join("destination/file").exists()
+    });
+    ferry.stops(By::Terminate);
 }
