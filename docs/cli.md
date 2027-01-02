@@ -463,8 +463,14 @@ taken to go.
 The exit status is the one the run would have, as far as it can be known
 without changing anything: an entry that would fail, as a file where a
 directory stays, is said, and not listed, and the dry run exits with 23.
-What only trying finds, as a permission refused or a drive full, it does not
-say.
+What only trying finds, as a permission refused, a drive full, or, without
+`-x`, a mount point where something is to be deleted or replaced, which the
+system does not let go of, it does not say, as rsync's dry run does not; of a
+mount point in a file's way with anything in it, `copy`'s says that it is not
+empty, where the run says that it is busy. And listing what would go of a
+directory that stays may take temporary files, where a run deletes as it
+goes: past 64 MiB of names, in `TMPDIR`, without which the dry run stops, and
+exits with 1.
 
 An unchanged tree prints nothing.
 

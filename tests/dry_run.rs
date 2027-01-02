@@ -609,3 +609,39 @@ fn a_large_directory_in_a_files_way_is_listed_whole() {
     assert_eq!(deleted.next(), None);
     assert!(listing.ends_with("z8\nz9\n"));
 }
+
+/// A dry run that cannot keep on disk what it finds a run would delete
+/// stops, naming `TMPDIR`, whether that is of an extra directory or of one
+/// in a file's way; the run, which keeps nothing so, needs no such files.
+#[test]
+fn a_dry_run_that_cannot_keep_what_it_finds_stops() {
+    let missing = "/nonexistent/ferry";
+    for (in_the_way, status) in [(false, 0), (true, 23)] {
+        let temp = tempfile::tempdir().unwrap();
+        let (source, destination) = (temp.path().join("source"), temp.path().join("destination"));
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join(if in_the_way { "old" } else { "new" }), "x").unwrap();
+        fs::create_dir_all(destination.join("old")).unwrap();
+        fs::write(destination.join("old/note.keep"), "x").unwrap();
+        for index in 0..100 {
+            fs::write(destination.join(format!("old/{index:050}")), "x").unwrap();
+        }
+        let run = |dry: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ferry"))
+                .args(["sync", "--no-ui", "--exclude=*.keep"])
+                .args(dry)
+                .args([&contents(&source), &destination])
+                .env("FERRY_TEST_NAMES_HELD", "2000")
+                .env("TMPDIR", missing)
+                .output()
+                .unwrap()
+        };
+        let dry = run(&["--dry-run"]);
+        assert_eq!(dry.status.code(), Some(1), "{}", stderr(&dry));
+        assert!(stderr(&dry).contains("TMPDIR"), "{}", stderr(&dry));
+        assert!(destination.join(format!("old/{:050}", 0)).exists());
+        let real = run(&[]);
+        assert_eq!(real.status.code(), Some(status), "{}", stderr(&real));
+        assert_eq!(paths(&destination.join("old")), ["note.keep"]);
+    }
+}
