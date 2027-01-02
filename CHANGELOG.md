@@ -54,13 +54,11 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 ### Fixed
 
 - **A transfer whose channel to a host does not open fails, and says which
-  channel, where it waited for ever.** A server waited without end for a
-  stream that `sshd` refused, or for one whose `ssh` waited for a password
-  of its own, as with `--remote-join` past `sshd`'s `MaxSessions`, and one
-  Ctrl-C did not end it. One refused now fails the transfer at once; one
-  that neither opens nor fails, after 30 seconds; and one Ctrl-C stops it
-  meanwhile. A round of `--watch` that meets one ends the watch, as any
-  failure does.
+  channel, where it waited for ever.** One refused fails the transfer at
+  once, and one that neither opens nor fails, after 30 seconds; one Ctrl-C
+  stops it meanwhile, which did nothing before. A round of `--watch` that
+  meets one ends the watch, as any failure does; so with `--remote-join`,
+  where Ferry was removed from the host as the watch ran.
 - **The first Ctrl-C, `SIGTERM` or `SIGHUP` stops Ferry while it logs in,
   and while it asks for `sudo`'s password,** and nothing is asked again.
   Before, one did nothing while an `ssh` Ferry ran there did not end, an
@@ -95,18 +93,21 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   entry and left what it had not come to. The error still fails the
   transfer, with 23, and now names what could not be deleted, and how many
   more could not, on one line for each extra directory.
-- **`--remote-join` no longer waits without end on a path with a round trip
-  of about 105 ms or more.** It opened up to eight streams, each a session
-  on the host, 11 with the rest, where `sshd` lets one connection have 10
-  unless told otherwise. It now opens at most four, and two between two
-  hosts; and to or from this machine, where `sshd` lets through fewer, as
-  its `MaxSessions` says, the transfer goes on with those.
-- **Nothing Ferry runs on a host logs in by itself any more.** Where the SSH
-  connection refused it a session, or was gone, `ssh` connected again, with
-  a key, maybe to another machine behind the same name, or asked for a
-  password in the middle of the transfer. And with `ControlMaster yes` in
-  `~/.ssh/config`, every `ssh` Ferry ran did so: five logins for a copy,
-  now one.
+- **`--remote-join` works on a path with a round trip of about 105 ms or
+  more, and on a host that lets through few sessions.** It opened up to
+  eight streams, each a session on the host, 11 with the rest, where `sshd`
+  lets one connection have 10 unless told otherwise, and waited for ever
+  for those refused. It now opens at most four, and two between two hosts.
+  To or from this machine, where `sshd` lets through fewer, as its
+  `MaxSessions` says, the transfer goes on with those, and says how many;
+  with none, or between two hosts with any refused, it fails at once, and
+  says why.
+- **Ferry logs in once to each host, and nothing it runs there logs in by
+  itself any more.** Where the SSH connection refused it a session, or was
+  gone, `ssh` connected again, with a key, maybe to another machine behind
+  the same name, or asked for a password in the middle of the transfer. And
+  with `ControlMaster yes` in `~/.ssh/config`, every `ssh` Ferry ran did
+  so: five logins for a copy, now one.
 - **A `--watch` to a host that runs for more than an hour no longer loses
   its Ferry there.** Another version installed on the host meanwhile, which
   removes old ones not used in the last hour, could remove the one the
@@ -114,7 +115,8 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 - **Ferry installs on a host that has `wget`, no `curl`, and a firewall
   that drops its connections out.** The host's download went on until its
   session was given up on, and the install failed, each time. It is now
-  given up on once nothing came for 20 seconds, and Ferry is uploaded.
+  given up on once nothing came for 20 seconds, and Ferry is uploaded. And
+  a download ends, and leaves nothing behind, when you stop Ferry.
 
 ## [0.24.0] - 2026-11-20
 
