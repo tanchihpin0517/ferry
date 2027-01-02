@@ -469,6 +469,65 @@ fn a_watch_to_a_host_carries_each_change_over() {
     assert_eq!(beats.matches("client pinged").count(), 3, "{beats}");
 }
 
+/// A host's monitor marks the build it runs used for as long as it runs, so
+/// that an install by another client, which removes old builds but those
+/// used in the last hour, leaves it for the watch's later rounds; and leaves
+/// alone a directory that is no build's, as `--remote-ferry` may name.
+#[test]
+fn a_watch_keeps_its_build_on_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "a").unwrap();
+    fs::create_dir(temp.path().join("home")).unwrap();
+    let ferry = env!("CARGO_BIN_EXE_ferry");
+    let build = Command::new(ferry).arg("build-id").output().unwrap().stdout;
+    let build = String::from_utf8(build).unwrap().trim().to_owned();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    let used = |directory: &Path| fs::metadata(directory).unwrap().modified().unwrap();
+    let ssh = fake_ssh(temp.path());
+    for (directory, marked) in [
+        (temp.path().join("bin").join(&build), true),
+        (temp.path().join("mine").join(&build), false),
+    ] {
+        fs::create_dir_all(&directory).unwrap();
+        fs::copy(ferry, directory.join("ferry")).unwrap();
+        let destination = temp.path().join(format!("destination-{marked}"));
+        let log = temp.path().join("log");
+        let mut child = watch(
+            &[
+                "copy".as_ref(),
+                "--watch=0".as_ref(),
+                "--remote-join".as_ref(),
+                "--remote-ferry".as_ref(),
+                directory.join("ferry").as_os_str(),
+                contents(&source).as_os_str(),
+                format!("host:{}/", destination.display()).as_ref(),
+            ],
+            &log,
+            &[
+                ("FERRY_SSH", &ssh),
+                ("FERRY_HOME", &temp.path().join("home")),
+                ("FERRY_TEST_BUILD_USED", Path::new("1")),
+            ],
+        );
+        until("the first round", &log, || destination.join("a").exists());
+        fs::File::open(&directory)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        if marked {
+            until("the build marked used", &log, || {
+                used(&directory) > long_ago + Duration::from_secs(3600)
+            });
+        } else {
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(used(&directory), long_ago);
+        }
+        interrupt(&mut child, &log);
+    }
+}
+
 #[test]
 fn a_watch_whose_connection_drops_ends() {
     let temp = tempfile::tempdir().unwrap();

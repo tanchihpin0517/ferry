@@ -1263,7 +1263,10 @@ nothing to probe or install for it. On a host:
   builds. Each use of a build, and each install, marks its directory used, by
   its modification time, and removes the others beyond three, but for any
   used in the last hour: another client may have just probed it, and be
-  about to start it. The age comes from `find -mmin`; on a host without it,
+  about to start it. A monitor marks the build it runs used every 10
+  minutes, as a watch, or a long transfer, starts servers from it past the
+  hour too; but never a directory that is not a build's, as where
+  `--remote-ferry` names a program of yours. The age comes from `find -mmin`; on a host without it,
   as some container images are, the age is not known, and all but three are
   removed, so that old builds never pile up.
 - **Releases are built by CI.** A release workflow, on a tag `v<version>`

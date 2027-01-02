@@ -26,6 +26,8 @@
 //!   host, before it is taken for lost; how long what is waited for before
 //!   the heartbeat may take; and the grace of a host that lost its
 //!   connection. The heartbeat goes six times within it.
+//! - `FERRY_TEST_BUILD_USED=<seconds>`: how often a host's monitor marks the
+//!   build it runs used, instead of 10 minutes.
 //! - `FERRY_TEST_STALL=<role>`: each stage of that role waits 5 s as it
 //!   starts, as one held up would; `signals`, the thread that takes them,
 //!   so that a signal waits meanwhile; `signal-taken`, the same thread once
@@ -66,6 +68,7 @@ static MAX_PAYLOAD: OnceLock<Option<u32>> = OnceLock::new();
 static MASTER_WAIT: OnceLock<Option<u64>> = OnceLock::new();
 static STILL: OnceLock<Option<u64>> = OnceLock::new();
 static SILENCE: OnceLock<Option<u64>> = OnceLock::new();
+static BUILD_USED: OnceLock<Option<u64>> = OnceLock::new();
 static STALL: OnceLock<Option<String>> = OnceLock::new();
 static REMOVE_DEPTH: OnceLock<Option<usize>> = OnceLock::new();
 static NAMES_HELD: OnceLock<Option<usize>> = OnceLock::new();
@@ -194,6 +197,12 @@ pub fn still() -> Option<std::time::Duration> {
 /// connection, if `FERRY_TEST_SILENCE` says.
 pub fn silence() -> Option<std::time::Duration> {
     seconds(&SILENCE, "FERRY_TEST_SILENCE")
+}
+
+/// How often a host's monitor marks its build used, if
+/// `FERRY_TEST_BUILD_USED` says.
+pub fn build_used() -> Option<std::time::Duration> {
+    seconds(&BUILD_USED, "FERRY_TEST_BUILD_USED")
 }
 
 /// How many streams the client makes, if `FERRY_TEST_STREAMS` says.
