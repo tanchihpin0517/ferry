@@ -132,6 +132,8 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 - **A host whose `sh` is an older `bash`, as on macOS and RHEL 8, no longer
   shows `Terminated` and lines of Ferry's script** each time Ferry starts
   there.
+- **Copying a single file that SOURCE never sends names the file** in the
+  error, by its path at DESTINATION, where it said `cannot copy .`.
 
 ## [0.24.0] - 2026-11-20
 
