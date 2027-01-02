@@ -633,11 +633,13 @@ impl Comparing {
                             true => open(|| {
                                 opening(interrupt::let_in(
                                     || fsys::open_directory_to_work_in(&**directory, name),
-                                    |opened| match self.opened.get() {
-                                        Some(root) => {
-                                            Reached::Under(Arc::clone(root), path.to_vec())
-                                        }
-                                        None => Reached::Open(Arc::clone(opened)),
+                                    |opened| match (self.opened.get(), fsys::fstat(opened)) {
+                                        (Some(root), Ok(found)) => Reached::Under {
+                                            root: Arc::clone(root),
+                                            path: path.to_vec(),
+                                            key: found.key(),
+                                        },
+                                        _ => Reached::Open(Arc::clone(opened)),
                                     },
                                 ))
                             }),
