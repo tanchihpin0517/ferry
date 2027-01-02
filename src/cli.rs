@@ -579,11 +579,14 @@ pub fn run() -> Result<ExitCode> {
 
 /// The server writes nothing but packets to its output, and reports a failure
 /// to the client in a packet, so it prints nothing itself. A stream joining
-/// it prints why it cannot.
+/// it prints why it cannot, but where an end of it is gone.
 fn serve(join: Option<&str>, sudo: bool, port: bool, lifeline: bool) -> ExitCode {
     let served = match join {
-        Some(socket) => transport::join(socket, sudo)
-            .inspect_err(|error| crate::status::say(format_args!("{error:#}"))),
+        Some(socket) => transport::join(socket, sudo).inspect_err(|error| {
+            if !error.is::<transport::join::Gone>() {
+                crate::status::say(format_args!("{error:#}"));
+            }
+        }),
         None => peer::serve(&build_info::identity(), sudo, port, lifeline),
     };
     match served {
