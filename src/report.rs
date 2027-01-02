@@ -150,6 +150,9 @@ pub enum Report {
     /// both servers, as what one says may wait long behind the data, which
     /// goes at once: the other's goes the other way.
     Started,
+    /// Asked whether its streams came, the server says that not all did. One
+    /// they came to says nothing more, as it said so before, or is about to.
+    Lacking,
     /// The server's peer is done, and its stream's end written: the server
     /// ends as the client closes its control connection.
     Done,

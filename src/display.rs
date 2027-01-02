@@ -75,6 +75,7 @@ impl Item {
             Report::Failed(_)
             | Report::Joined
             | Report::Started
+            | Report::Lacking
             | Report::Done
             | Report::Profile(_)
             | Report::Snapshot(_)

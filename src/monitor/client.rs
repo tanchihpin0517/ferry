@@ -51,6 +51,7 @@ enum Event {
     Carries(Key),
     Joined(Key),
     Started(Key),
+    Lacks(Key),
     NotStarted(Key),
     Done(Key),
     Failed(Key, String),
@@ -59,6 +60,7 @@ enum Event {
     Resumed(Key),
     OnClose(Key, Arc<dyn Fn() + Send + Sync>),
     OnStop(Key, Arc<dyn Fn() + Send + Sync>),
+    OnAsk(Key, Arc<dyn Fn() + Send + Sync>),
     OnLook(Key, Arc<dyn Fn() + Send + Sync>),
     Look(Key),
     Looked(Key, Outside),
@@ -352,6 +354,11 @@ impl Node {
         self.send(Event::Started(self.key));
     }
 
+    /// The worker said, asked, that its streams did not all come.
+    pub fn lacks(&self) {
+        self.send(Event::Lacks(self.key));
+    }
+
     /// The worker never started, or no one can say how it ended: nothing
     /// more is waited for of it.
     pub fn not_started(&self) {
@@ -391,6 +398,11 @@ impl Node {
         self.send(Event::OnClose(self.key, Arc::new(close)));
     }
 
+    /// What asking the worker whether its streams came is.
+    pub fn on_ask(&self, ask: impl Fn() + Send + Sync + 'static) {
+        self.send(Event::OnAsk(self.key, Arc::new(ask)));
+    }
+
     /// What telling the host's monitor to stop is.
     pub fn on_stop(&self, stop: impl Fn() + Send + Sync + 'static) {
         self.send(Event::OnStop(self.key, Arc::new(stop)));
@@ -428,10 +440,13 @@ struct Driver {
     closes: HashMap<ScopeId, Arc<dyn Fn() + Send + Sync>>,
     stops: HashMap<ScopeId, Arc<dyn Fn() + Send + Sync>>,
     looks: HashMap<ScopeId, Arc<dyn Fn() + Send + Sync>>,
-    /// What was to be closed, or told to stop, before it was said how: it is
-    /// once it is said, as a server still starting when the transfer fails.
+    asks: HashMap<ScopeId, Arc<dyn Fn() + Send + Sync>>,
+    /// What was to be closed, told to stop, or asked, before it was said
+    /// how: it is once it is said, as a server still starting when the
+    /// transfer fails.
     closes_due: HashSet<ScopeId>,
     stops_due: HashSet<ScopeId>,
+    asks_due: HashSet<ScopeId>,
     statuses: HashMap<ScopeId, ExitStatus>,
     /// Where what the user is told goes, once the display shows it; what is
     /// yet to be told.
@@ -461,8 +476,10 @@ impl Driver {
             closes: HashMap::new(),
             stops: HashMap::new(),
             looks: HashMap::new(),
+            asks: HashMap::new(),
             closes_due: HashSet::new(),
             stops_due: HashSet::new(),
+            asks_due: HashSet::new(),
             statuses: HashMap::new(),
             reports: None,
             unsaid: VecDeque::new(),
@@ -590,6 +607,11 @@ impl Driver {
                     self.core.started();
                 }
             }
+            Event::Lacks(key) => {
+                if let Some(id) = scope(self, key) {
+                    self.core.lacks(id, now);
+                }
+            }
             Event::NotStarted(key) => {
                 if let Some(id) = scope(self, key) {
                     self.core.worker_ended(id, now);
@@ -629,6 +651,14 @@ impl Driver {
                     }
                 }
             }
+            Event::OnAsk(key, ask) => {
+                if let Some(id) = scope(self, key) {
+                    self.asks.insert(id, ask);
+                    if self.asks_due.remove(&id) {
+                        self.ask(id);
+                    }
+                }
+            }
             Event::OnStop(key, stop) => {
                 if let Some(id) = scope(self, key) {
                     self.stops.insert(id, stop);
@@ -662,7 +692,7 @@ impl Driver {
                 self.core.terminate(now);
             }
             Event::Finish => self.core.finish(now),
-            Event::Fail(why) => self.core.fail(Cause::Said(why), now),
+            Event::Fail(why) => self.core.said(why, now),
             Event::Show(reports) => self.reports = reports,
         }
     }
@@ -680,8 +710,10 @@ impl Driver {
             self.closes.remove(id);
             self.stops.remove(id);
             self.looks.remove(id);
+            self.asks.remove(id);
             self.closes_due.remove(id);
             self.stops_due.remove(id);
+            self.asks_due.remove(id);
             self.statuses.remove(id);
         }
     }
@@ -728,6 +760,7 @@ impl Driver {
             }
             Action::Close(id) => self.close(id),
             Action::SendStop(id) => self.stop(id),
+            Action::Ask(id) => self.ask(id),
             Action::Note(note) => {
                 let said = self.said(&note);
                 if let Some(said) = said {
@@ -779,6 +812,17 @@ impl Driver {
         };
         let stop = Arc::clone(stop);
         crate::threads::spawn("stop", move || stop());
+    }
+
+    /// Asks a worker whether its streams came, as [`Driver::close`] closes:
+    /// once it was told to go on, and not before.
+    fn ask(&mut self, id: ScopeId) {
+        let Some(ask) = self.asks.get(&id) else {
+            self.asks_due.insert(id);
+            return;
+        };
+        let ask = Arc::clone(ask);
+        crate::threads::spawn("ask", move || ask());
     }
 
     /// Says how a worker, or process, looks from outside: one of the

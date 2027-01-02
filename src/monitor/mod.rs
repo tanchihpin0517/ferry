@@ -142,7 +142,8 @@ pub enum Role {
     /// A channel that carries a stream to the server it is under, which says
     /// that it got through: see [`Core::joined`]. One that ends before, or
     /// does not within the silence, fails the transfer, as that server would
-    /// wait for it for nothing.
+    /// wait for it for nothing: once that server, asked, says that it does
+    /// not have it, as what it said may be heard late.
     Stream {
         /// It is a session of the SSH connection, as where the stream joins
         /// its server through the shell: `sshd` may refuse it for that.
@@ -240,6 +241,9 @@ pub enum Action {
     Close(ScopeId),
     /// Tell a host's monitor to stop what it started, on the link.
     SendStop(ScopeId),
+    /// Ask a worker, on its control connection, whether its streams came:
+    /// what it says goes to [`Core::joined`], or [`Core::lacks`].
+    Ask(ScopeId),
     /// Tell the one watching: the user, or, on a host, the client.
     Note(Note),
     /// The root ended, and nothing under it is waited for any more.
@@ -285,6 +289,8 @@ enum What {
         lasting: bool,
         /// It said its streams are there.
         joined: bool,
+        /// It was asked whether they are.
+        asked: bool,
         /// It said it is done.
         done: bool,
         /// Its end is known: it ended, and all it said is read.
@@ -307,8 +313,20 @@ enum What {
         /// It exited, or was killed and is not waited for.
         exited: bool,
         signalled: Option<Signal>,
+        /// It carried a stream, and ended before its server was heard to
+        /// have it, not by this monitor: how, and when.
+        cut: Option<(Cut, Instant)>,
     },
     Plain,
+}
+
+/// How a stream's channel ended before its server was heard to have it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// By itself.
+    Ended,
+    /// By SIGKILL, as the client ends one it gives up on preparing.
+    Killed,
 }
 
 /// Where a Liveness is, and since when: the last word heard, or the start
@@ -503,6 +521,7 @@ impl Core {
             New::Worker | New::Lasting => What::Worker {
                 lasting: new == New::Lasting,
                 joined: false,
+                asked: false,
                 done: false,
                 over: false,
                 closed: false,
@@ -515,6 +534,7 @@ impl Core {
                 opened: now,
                 exited: false,
                 signalled: None,
+                cut: None,
             },
             New::Plain => What::Plain,
         };
@@ -613,14 +633,15 @@ impl Core {
 
     /// A channel, answered at its far end, carries a stream from now on to
     /// the worker it is under, which is yet to say that it has it: until
-    /// then, one that ends fails the transfer, as [`Role::Stream`] does.
+    /// then, one that ends fails the transfer, as [`Role::Stream`] does, and
+    /// so does one that ended meanwhile.
     /// Before, as a [`Role::Channel`], it is the client's to do without.
-    /// One that ended meanwhile fails the transfer now.
     pub fn carries(&mut self, process: ScopeId, now: Instant) {
         let What::Process {
             role,
             opened,
             exited,
+            cut,
             ..
         } = &mut self.scopes[process.0].what
         else {
@@ -628,8 +649,11 @@ impl Core {
         };
         *role = Role::Stream { session: true };
         *opened = now;
-        if *exited && let Some(worker) = self.scopes[process.0].parent {
-            self.unjoined(process, worker, None, now);
+        if *exited {
+            *cut = Some((Cut::Ended, now));
+            if let Some(worker) = self.scopes[process.0].parent {
+                self.was_cut(worker);
+            }
         }
     }
 
@@ -644,11 +668,41 @@ impl Core {
             if let What::Process {
                 role: Role::Stream { .. },
                 through,
+                cut,
                 ..
             } = &mut self.scopes[child.0].what
             {
                 *through = true;
+                *cut = None;
             }
+        }
+    }
+
+    /// A worker, asked whether its streams are there, said that they are
+    /// not: the transfer fails for the channel that ended first, to either
+    /// server, as the other's ends with it; or for the worker's that did not
+    /// get through in time. One heard to have them since is done with.
+    pub fn lacks(&mut self, worker: ScopeId, now: Instant) {
+        let first = self.scopes[worker.0]
+            .children
+            .iter()
+            .filter_map(|child| match self.scopes[child.0].what {
+                What::Process {
+                    role: Role::Stream { .. },
+                    through: false,
+                    opened,
+                    cut,
+                    ..
+                } => Some((cut.is_none(), opened, *child)),
+                _ => None,
+            })
+            .min();
+        if let Some((late, _, channel)) = first {
+            let late = late.then_some(self.timing.silence);
+            let cause = self
+                .lacking(None)
+                .unwrap_or_else(|| self.unjoined(channel, worker, late));
+            self.fail(cause, now);
         }
     }
 
@@ -663,6 +717,14 @@ impl Core {
                 self.joined(scope);
             }
         }
+    }
+
+    /// The transfer failed, as what uses the monitor found, and says: for a
+    /// stream's channel that ended, if one did, as what was being prepared
+    /// then failed for it, but knows less of why.
+    pub fn said(&mut self, why: String, now: Instant) {
+        let cause = self.lacking(None).unwrap_or(Cause::Said(why));
+        self.fail(cause, now);
     }
 
     /// The transfer fails, for `cause`, unless it is ending already. What
@@ -683,8 +745,12 @@ impl Core {
     /// connection closes. Once all are done, and their ends known, the
     /// transfer is.
     pub fn done(&mut self, worker: ScopeId, now: Instant) {
-        if let What::Worker { done, .. } = &mut self.scopes[worker.0].what {
+        if let What::Worker { done, lasting, .. } = &mut self.scopes[worker.0].what {
             *done = true;
+            // Each server had its streams then.
+            if !*lasting {
+                self.started();
+            }
         }
         self.close(worker);
         self.settle(worker, now);
@@ -692,9 +758,15 @@ impl Core {
         self.round_over_if_all_done();
     }
 
-    /// A worker said it failed: the first is the transfer's cause.
+    /// A worker said it failed: the first is the transfer's cause. One that
+    /// failed before it said the streams started did so as one never did: a
+    /// channel to the other server that ended is the cause then, as the one
+    /// that failed knows less of why.
     pub fn failed(&mut self, worker: ScopeId, message: String, now: Instant) {
-        self.fail(Cause::Failed { worker, message }, now);
+        let cause = self
+            .lacking(Some(worker))
+            .unwrap_or(Cause::Failed { worker, message });
+        self.fail(cause, now);
     }
 
     /// What a worker says on its control connection is read from now on:
@@ -747,7 +819,8 @@ impl Core {
     }
 
     /// A worker's end is known. One not done ended before its time: the
-    /// transfer fails, unless it is ending already.
+    /// transfer fails, unless it is ending already, for it, or for what
+    /// [`Core::failed`] has it fail for.
     fn conclude(&mut self, worker: ScopeId, now: Instant) {
         let What::Worker { done, over, .. } = &mut self.scopes[worker.0].what else {
             return;
@@ -758,7 +831,8 @@ impl Core {
         *over = true;
         let done = *done;
         if !done {
-            self.fail(Cause::Gone { worker }, now);
+            let cause = self.lacking(Some(worker)).unwrap_or(Cause::Gone { worker });
+            self.fail(cause, now);
         }
         self.settle(worker, now);
         self.finish_if_all_done(now);
@@ -777,6 +851,7 @@ impl Core {
             through,
             exited,
             signalled,
+            cut,
             ..
         } = &mut self.scopes[process.0].what
         else {
@@ -789,13 +864,16 @@ impl Core {
         let role = *role;
         let cut_short =
             matches!(role, Role::Stream { .. }) && !*through && !(killed && signalled.is_some());
+        if cut_short {
+            *cut = Some((if killed { Cut::Killed } else { Cut::Ended }, now));
+        }
         if let Some(parent) = self.scopes[process.0].parent
             && matches!(self.scopes[parent.0].what, What::Worker { .. })
         {
             if role == Role::Worker {
                 self.worker_exited(parent, now);
             } else if cut_short {
-                self.unjoined(process, parent, None, now);
+                self.was_cut(parent);
             }
         }
         self.settle(process, now);
@@ -804,17 +882,59 @@ impl Core {
         self.round_over_if_all_done();
     }
 
-    /// A stream's `channel` to `worker` ended on its own before the worker
-    /// had its streams, or was `late`: the transfer fails for it. The server
-    /// at the stream's other end, which sees it end too, and may have said
-    /// so first, knows less of why: the channel is the cause then too.
-    fn unjoined(
-        &mut self,
-        channel: ScopeId,
-        worker: ScopeId,
-        late: Option<Duration>,
-        now: Instant,
-    ) {
+    /// A stream's channel to `worker` ended, and the worker was not heard
+    /// to have its streams. That says nothing yet: what it says, and this,
+    /// come by different ways, and a small transfer may be done before the
+    /// first word of it is heard. So the worker is asked, and answers where
+    /// it said that they came, if it did: what is heard first is so. Where
+    /// the transfer is ending already, as the server at the stream's other
+    /// end, or what was being prepared, failed for it and said so first, the
+    /// channel is the cause, as either knows less of why.
+    fn was_cut(&mut self, worker: ScopeId) {
+        let but = match &self.scopes[ROOT.0].ending {
+            None => return self.ask(worker),
+            Some(Reason::Failed(Cause::Failed { worker, .. } | Cause::Gone { worker })) => {
+                Some(*worker)
+            }
+            Some(Reason::Failed(Cause::Said(_))) => None,
+            Some(_) => return,
+        };
+        if let Some(cause) = self.lacking(but) {
+            self.scopes[ROOT.0].ending = Some(Reason::Failed(cause));
+        }
+    }
+
+    /// Asks a worker whether its streams came, once.
+    fn ask(&mut self, worker: ScopeId) {
+        if let What::Worker { asked, .. } = &mut self.scopes[worker.0].what
+            && !*asked
+        {
+            *asked = true;
+            self.actions.push(Action::Ask(worker));
+        }
+    }
+
+    /// The first stream's channel that ended by itself before its server was
+    /// heard to have it, as a cause, but for one to `but`: what a server says
+    /// of its own streams is heard in turn, so its word goes before.
+    fn lacking(&self, but: Option<ScopeId>) -> Option<Cause> {
+        let (_, id, worker) = self
+            .scopes
+            .iter()
+            .filter_map(|(id, scope)| match scope.what {
+                What::Process {
+                    cut: Some((Cut::Ended, at)),
+                    ..
+                } => Some((at, id, scope.parent.filter(|worker| Some(*worker) != but)?)),
+                _ => None,
+            })
+            .min()?;
+        Some(self.unjoined(id, worker, None))
+    }
+
+    /// That `worker` does not have its streams, for its `channel`, which
+    /// ended, or was `late`.
+    fn unjoined(&self, channel: ScopeId, worker: ScopeId, late: Option<Duration>) -> Cause {
         let session = matches!(
             self.scopes[channel.0].what,
             What::Process {
@@ -822,19 +942,11 @@ impl Core {
                 ..
             }
         );
-        let cause = Cause::Unjoined {
+        Cause::Unjoined {
             channel,
             worker,
             late,
             session,
-        };
-        if let Some(Reason::Failed(Cause::Failed { worker: other, .. })) =
-            &self.scopes[ROOT.0].ending
-            && *other != worker
-        {
-            self.scopes[ROOT.0].ending = Some(Reason::Failed(cause));
-        } else {
-            self.fail(cause, now);
         }
     }
 
@@ -962,11 +1074,10 @@ impl Core {
                 self.lose(id, how, now);
             }
         }
-        let silence = self.timing.silence;
-        if let Some((due, channel, worker)) = self.stream_due()
+        while let Some((due, worker)) = self.stream_due()
             && now >= due
         {
-            self.unjoined(channel, worker, Some(silence), now);
+            self.ask(worker);
         }
         if let Some(grace) = self.grace
             && now >= grace
@@ -995,7 +1106,7 @@ impl Core {
                 }
                 _ => None,
             });
-        let joined = self.stream_due().map(|(due, ..)| due);
+        let joined = self.stream_due().map(|(due, _)| due);
         let grace = self.grace.filter(|_| !self.over);
         let said = match self.awaiting {
             Some((since, false)) => Some(since + self.timing.say_after),
@@ -1004,13 +1115,14 @@ impl Core {
         lost.chain(joined).chain(grace).chain(said).min()
     }
 
-    /// The stream's channel that is to get through first, to which worker,
-    /// and by when: within the silence, as what is waited for before a
-    /// heartbeat is, as no heartbeat says that it will.
-    fn stream_due(&self) -> Option<(Instant, ScopeId, ScopeId)> {
+    /// The worker to be asked first whether its streams came, and when:
+    /// once a channel of one was not heard to get through within the silence,
+    /// as what is waited for before a heartbeat is, as no heartbeat says that
+    /// it will.
+    fn stream_due(&self) -> Option<(Instant, ScopeId)> {
         self.scopes
             .iter()
-            .filter_map(|(id, scope)| match scope.what {
+            .filter_map(|(_, scope)| match scope.what {
                 What::Process {
                     role: Role::Stream { .. },
                     through: false,
@@ -1018,7 +1130,12 @@ impl Core {
                     opened,
                     ..
                 } if scope.ending.is_none() => {
-                    Some((opened + self.timing.silence, id, scope.parent?))
+                    let worker = scope.parent?;
+                    matches!(
+                        self.scopes[worker.0].what,
+                        What::Worker { asked: false, .. }
+                    )
+                    .then_some((opened + self.timing.silence, worker))
                 }
                 _ => None,
             })

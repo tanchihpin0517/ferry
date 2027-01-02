@@ -132,6 +132,26 @@ impl Ferry {
     /// Starts a copy, or, with `watch`, a watch, over the fake `ssh`, its
     /// channels `bad` not opening, as `how` says.
     fn start(way: Way, sides: Sides, bad: &[usize], how: &str, silence: u64, watch: bool) -> Self {
+        Self::start_with(way, sides, bad, how, silence, watch, &[])
+    }
+
+    /// As [`Ferry::start`], what each server says heard late, by 5 s, as by a
+    /// client held up.
+    fn start_hard_of_hearing(way: Way, sides: Sides, bad: &[usize], watch: bool) -> Self {
+        let late = [("FERRY_TEST_STALL", "follow")];
+        Self::start_with(way, sides, bad, "fail", 30, watch, &late)
+    }
+
+    /// As [`Ferry::start`], with `environment` set.
+    fn start_with(
+        way: Way,
+        sides: Sides,
+        bad: &[usize],
+        how: &str,
+        silence: u64,
+        watch: bool,
+        environment: &[(&str, &str)],
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path();
         fs::create_dir(path.join("home")).unwrap();
@@ -161,6 +181,7 @@ impl Ferry {
                     .fold(" ".to_owned(), |bad, n| format!("{bad}{n} ")),
             )
             .env("FAKE_HOW", how)
+            .envs(environment.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(path.join("said")).unwrap());
@@ -234,6 +255,11 @@ impl Ferry {
             .collect()
     }
 
+    /// Whether the file it copies is there, holding `content`.
+    fn copied(&self, content: &str) -> bool {
+        fs::read(self.path().join("destination/file")).is_ok_and(|read| read == content.as_bytes())
+    }
+
     /// How many channels it opened.
     fn channels(&self) -> usize {
         (1..)
@@ -285,6 +311,50 @@ fn a_transfer_opens_the_channels_counted_here() {
     });
 }
 
+/// A transfer whose streams were there is done well, however late the
+/// client hears so: it sees the channels that carried them end first, as
+/// each comes by a way of its own. So is each round of a watch, which goes
+/// on.
+#[test]
+fn a_transfer_whose_servers_are_heard_late_is_done() {
+    let cases: Vec<_> = WAYS
+        .iter()
+        .flat_map(|way| SIDES.map(|sides| (*way, sides)))
+        .flat_map(|(way, sides)| [(way, sides, None, false), (way, sides, None, true)])
+        // With a stream refused that it does without, too.
+        .chain(
+            every_channel()
+                .into_iter()
+                .filter(|&(way, sides, n)| sides.does_without(way, n))
+                .map(|(way, sides, n)| (way, sides, Some(n), false)),
+        )
+        .collect();
+    each(&cases, |&(way, sides, bad, watch)| {
+        let mut ferry = Ferry::start_hard_of_hearing(way, sides, bad.as_slice(), watch);
+        let mut status = None;
+        if watch {
+            // Each of another size: one may come within a second of the last.
+            for content in ["content", "content again", "content at last"] {
+                fs::write(ferry.path().join("source/file"), content).unwrap();
+                ferry.until(content, PATIENCE * 2, |ferry| {
+                    status = ferry.child.try_wait().unwrap();
+                    status.is_some() || ferry.copied(content)
+                });
+            }
+            if status.is_none() {
+                let pid = Pid::from_raw(ferry.child.id() as i32).unwrap();
+                kill_process(pid, Signal::INT).unwrap();
+            }
+        }
+        let status = status.unwrap_or_else(|| ferry.ended(PATIENCE * 2));
+        let (what, said) = (&ferry.what, ferry.said());
+        let code = if watch { 130 } else { 0 };
+        assert_eq!(status.code(), Some(code), "{what}, watch {watch}: {said}");
+        let last = if watch { "content at last" } else { "content" };
+        assert!(ferry.copied(last), "{what}: {said}");
+    });
+}
+
 /// What a transfer that went on with one stream of its two said, and that it
 /// copied all there is.
 #[track_caller]
@@ -292,8 +362,7 @@ fn went_on_with_one(ferry: &Ferry, status: ExitStatus) {
     let said = ferry.said();
     assert!(status.success(), "{}: {said}", ferry.what);
     assert!(said.contains("goes on with 1"), "{}: {said}", ferry.what);
-    let copied = fs::read(ferry.path().join("destination/file")).unwrap();
-    assert_eq!(copied, b"content", "{}", ferry.what);
+    assert!(ferry.copied("content"), "{}", ferry.what);
 }
 
 /// Whichever channel does not open, the transfer fails at once, and says
@@ -315,6 +384,24 @@ fn a_channel_that_does_not_open_fails_the_transfer() {
         if why.contains("session") {
             assert!(last.contains("MaxSessions"), "{}: {said}", ferry.what);
         }
+    });
+}
+
+/// Nor is that missed where the client hears the servers late, as the word
+/// that the streams did not come.
+#[test]
+fn a_stream_that_does_not_open_fails_a_transfer_that_hears_late() {
+    let cases: Vec<_> = every_channel()
+        .into_iter()
+        .filter(|&(way, sides, n)| n == sides.channels() && !sides.does_without(way, n))
+        .collect();
+    each(&cases, |&(way, sides, n)| {
+        let mut ferry = Ferry::start_hard_of_hearing(way, sides, &[n], false);
+        let status = ferry.ended(PATIENCE * 2);
+        let said = ferry.said();
+        assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
+        let why = sides.channel(way, n);
+        assert!(said.contains(&why), "{}: {said}", ferry.what);
     });
 }
 
@@ -407,13 +494,7 @@ fn a_watch_whose_round_cannot_open_a_channel_ends() {
     ];
     each(&cases, |&(way, how, silence)| {
         let mut ferry = Ferry::start(way, Sides::Push, &[], how, silence, true);
-        let copied = |ferry: &mut Ferry, what: &str| {
-            fs::read(ferry.path().join("destination/file"))
-                .is_ok_and(|read| read == what.as_bytes())
-        };
-        ferry.until("the first round", PATIENCE, |ferry| {
-            copied(ferry, "content")
-        });
+        ferry.until("the first round", PATIENCE, |ferry| ferry.copied("content"));
         fs::write(ferry.path().join("bad"), "").unwrap();
         fs::write(ferry.path().join("source/file"), "changed, and longer").unwrap();
         let status = ferry.ended(PATIENCE);

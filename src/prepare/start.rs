@@ -199,7 +199,10 @@ impl Going {
             .control
             .sender()
             .send(&Control::Proceed(Proceed { guard, streams }))
-            .with_context(|| format!("tell {} to go on", self.side.name))
+            .with_context(|| format!("tell {} to go on", self.side.name))?;
+        // Only now: what it reads first is to go on.
+        self.side.worker.on_ask(self.side.control.asker());
+        Ok(())
     }
 }
 

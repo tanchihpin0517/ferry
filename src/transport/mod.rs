@@ -1326,6 +1326,17 @@ impl ControlConnection {
         exited(self.program.wait()?)
     }
 
+    /// What asks the server whether its streams came, from any thread, while
+    /// the connection is there, which it does not hold open.
+    pub fn asker(&self) -> impl Fn() + Send + Sync + 'static {
+        let writer = Arc::downgrade(&self.writer);
+        move || {
+            if let Some(writer) = writer.upgrade() {
+                let _ = ControlSender(writer).send(&protocol::Control::Streams);
+            }
+        }
+    }
+
     /// What closes what the client writes on the connection, with its end,
     /// from any thread, once: told it is over, or to stop, the server ends.
     /// It holds nothing open: the connection dropped, as on a failure

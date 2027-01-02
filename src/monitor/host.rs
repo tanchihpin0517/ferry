@@ -481,6 +481,7 @@ fn drive(
                 | Action::RoundOver(_)
                 | Action::Close(_)
                 | Action::SendStop(_)
+                | Action::Ask(_)
                 | Action::Note(Note::Stopping { .. } | Note::Abandoned(_)) => {}
             }
         }
