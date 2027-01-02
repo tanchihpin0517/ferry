@@ -51,6 +51,9 @@
 //!   with what each costs beside, are held before they are sorted on disk,
 //!   instead of [`crate::sorted::HELD`], so that a test can go past it with
 //!   a directory of a few hundred names.
+//! - `FERRY_TEST_STAT_FAILS=<name>`: looking at what has that name, in any
+//!   directory, fails with `EIO`, as on a network filesystem for a moment,
+//!   where opening and deleting it do not.
 //! - `FERRY_TEST_UNWATCHED=1`: the watcher takes SOURCE for on a
 //!   filesystem whose changes it cannot all see, as NFS.
 //! - `FERRY_TEST_WATCHES=<count>`: the watcher adds at most that many
@@ -76,6 +79,7 @@ static NAMES_HELD: OnceLock<Option<usize>> = OnceLock::new();
 static BEAT_LOG: OnceLock<Option<String>> = OnceLock::new();
 static STREAMS: OnceLock<Option<String>> = OnceLock::new();
 static CUT_STREAM: OnceLock<Option<String>> = OnceLock::new();
+static STAT_FAILS: OnceLock<Option<String>> = OnceLock::new();
 static UNWATCHED: OnceLock<Option<String>> = OnceLock::new();
 static WATCHES: OnceLock<Option<String>> = OnceLock::new();
 
@@ -106,6 +110,14 @@ pub fn fail_if(point: &str) -> Result<()> {
 /// error, but a way taken instead of another.
 pub fn failing(point: &str) -> bool {
     wanted(&FAIL, "FERRY_TEST_FAIL") == Some(point)
+}
+
+/// Fails, if `FERRY_TEST_STAT_FAILS` is `name`.
+pub fn stat_fails(name: &[u8]) -> std::io::Result<()> {
+    match wanted(&STAT_FAILS, "FERRY_TEST_STAT_FAILS") {
+        Some(failing) if failing.as_bytes() == name => Err(rustix::io::Errno::IO.into()),
+        _ => Ok(()),
+    }
 }
 
 /// The largest payload a packet may have, if `FERRY_TEST_MAX_PAYLOAD` sets

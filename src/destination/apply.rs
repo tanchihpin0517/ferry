@@ -622,8 +622,9 @@ fn make_root(
 
 /// Deletes a directory's extras, on the deleting lane, a chunk at a time,
 /// as they are read back: first leaving out, with `-x`, what is on another
-/// filesystem, and what is the Source could not read under another name.
-/// Fails only where the extras cannot be read back from disk.
+/// filesystem, and what is the Source could not read under another name,
+/// and what cannot be told not to be either. Fails only where the extras
+/// cannot be read back from disk.
 fn delete_on_lane(extra: Extra, state: &State, stop: &Stop) -> Result<Deleted> {
     let Extra {
         path,
@@ -631,12 +632,18 @@ fn delete_on_lane(extra: Extra, state: &State, stop: &Stop) -> Result<Deleted> {
         mut extras,
         unreadable,
     } = extra;
-    let same = aliases_of(&directory, &unreadable);
     let mut deleted = Deleted {
         path,
         deleted: false,
         failures: Vec::new(),
         kept: Vec::new(),
+    };
+    let spared = match Spared::of(&directory, &unreadable, &state.keep) {
+        Ok(spared) => spared,
+        Err(error) => {
+            deleted.failures.push((ALL, error));
+            return Ok(deleted);
+        }
     };
     while !stop.is_stopped() {
         let chunk = extras.next_chunk(compare::CHUNK).with_context(|| {
@@ -649,11 +656,15 @@ fn delete_on_lane(extra: Extra, state: &State, stop: &Stop) -> Result<Deleted> {
             break;
         }
         let chunk = not_left_out(&deleted.path, chunk, &state.keep);
-        let chunk = on_this_filesystem(&directory, chunk, &state.keep);
-        let (chunk, kept) = without_aliases(&directory, &same, chunk);
+        let Sorted {
+            gone,
+            kept,
+            failures,
+        } = spared.sort(chunk);
         deleted.kept.extend(kept);
-        let results = delete_extras(&directory, &deleted.path, &chunk, state, stop);
-        for (extra, result) in chunk.into_iter().zip(results) {
+        deleted.failures.extend(failures);
+        let results = delete_extras(&directory, &deleted.path, &gone, state, stop);
+        for (extra, result) in gone.into_iter().zip(results) {
             match result {
                 Ok(()) => deleted.deleted = true,
                 Err(error) => deleted.failures.push((extra, error)),
@@ -662,6 +673,10 @@ fn delete_on_lane(extra: Extra, state: &State, stop: &Stop) -> Result<Deleted> {
     }
     Ok(deleted)
 }
+
+/// What is not deleted, among a directory's failures, where that is all its
+/// extras: no name.
+const ALL: (Vec<u8>, bool) = (Vec::new(), true);
 
 /// A chunk of extras of the directory at `path`, but those the rules leave
 /// out: as rsync's `--delete` does, what is excluded is kept, and not said,
@@ -678,61 +693,90 @@ pub(super) fn not_left_out(path: &[u8], mut extras: Chunk, keep: &fsys::Keep) ->
     extras
 }
 
-/// A chunk of extras, but, with `-x`, none on another filesystem than the
-/// root's: as rsync's `-x` does, nothing is deleted in a directory there,
-/// and no directory there is deleted, a mount point, and neither is said.
-pub(super) fn on_this_filesystem(
-    directory: &OwnedFd,
-    mut extras: Chunk,
-    keep: &fsys::Keep,
-) -> Chunk {
-    if keep.device.get().is_none() || extras.is_empty() {
-        return extras;
-    }
-    if crate::fsys::fstat(directory).is_ok_and(|stat| keep.is_elsewhere(&stat)) {
-        return Vec::new();
-    }
-    extras.retain(|(name, is_directory)| {
-        !*is_directory || !fsys::stat(directory, name).is_ok_and(|stat| keep.is_elsewhere(&stat))
-    });
-    extras
+/// What of a directory's extras is not deleted for what it is.
+pub(super) struct Spared<'a> {
+    directory: &'a OwnedFd,
+    keep: &'a fsys::Keep,
+    /// The identities of what the Source could not read, in the directory,
+    /// by their names there: an extra of the same, under another name the
+    /// filesystem takes for the same, as one that ignores case does, is never
+    /// deleted.
+    same: HashSet<(u64, u64)>,
+    /// The directory is, with `-x`, on another filesystem than the root's:
+    /// as rsync's `-x` does, nothing is deleted in it.
+    elsewhere: bool,
 }
 
-/// The identities of what the Source could not read, in `directory`, by
-/// their names there: an extra of the same, under another name the
-/// filesystem takes for the same, as one that ignores case does, is never
-/// deleted.
-pub(super) fn aliases_of(directory: &OwnedFd, unreadable: &[Vec<u8>]) -> HashSet<(u64, u64)> {
-    unreadable
-        .iter()
-        .filter_map(|name| fsys::stat(directory, name).ok())
-        .map(|stat| identity(&stat))
-        .collect()
+/// A chunk of extras, sorted out.
+#[derive(Default)]
+pub(super) struct Sorted {
+    /// Those to delete.
+    pub(super) gone: Chunk,
+    /// Those that are what the Source could not read, under another name.
+    pub(super) kept: Vec<Vec<u8>>,
+    /// Those that could not be looked at, and why: each may be to be kept,
+    /// and so is.
+    pub(super) failures: Vec<((Vec<u8>, bool), io::Error)>,
+}
+
+impl<'a> Spared<'a> {
+    /// Of the extras of `directory`, in which the Source could not read
+    /// `unreadable`. Fails where what is not to be deleted cannot be told:
+    /// none of them is then.
+    pub(super) fn of(
+        directory: &'a OwnedFd,
+        unreadable: &[Vec<u8>],
+        keep: &'a fsys::Keep,
+    ) -> io::Result<Self> {
+        let elsewhere =
+            keep.device.get().is_some() && keep.is_elsewhere(&crate::fsys::fstat(directory)?);
+        let mut same = HashSet::new();
+        for name in unreadable {
+            same.extend(found(directory, name)?.map(|stat| identity(&stat)));
+        }
+        Ok(Self {
+            directory,
+            keep,
+            same,
+            elsewhere,
+        })
+    }
+
+    /// A chunk of the extras, sorted out: with `-x`, a directory on another
+    /// filesystem, a mount point, is not deleted, nor said.
+    pub(super) fn sort(&self, extras: Chunk) -> Sorted {
+        let mut sorted = Sorted::default();
+        if self.elsewhere {
+            return sorted;
+        }
+        let stays_on = self.keep.device.get().is_some();
+        for (name, is_directory) in extras {
+            if self.same.is_empty() && !(stays_on && is_directory) {
+                sorted.gone.push((name, is_directory));
+                continue;
+            }
+            match found(self.directory, &name) {
+                Ok(Some(stat)) if is_directory && self.keep.is_elsewhere(&stat) => {}
+                Ok(Some(stat)) if self.same.contains(&identity(&stat)) => sorted.kept.push(name),
+                Ok(_) => sorted.gone.push((name, is_directory)),
+                Err(error) => sorted.failures.push(((name, is_directory), error)),
+            }
+        }
+        sorted
+    }
+}
+
+/// The status of `name` in `directory`, if there is any such.
+fn found(directory: impl AsFd, name: &[u8]) -> io::Result<Option<fsys::Meta>> {
+    match fsys::stat(directory, name) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(error) if remove::is_gone(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn identity(stat: &fsys::Meta) -> (u64, u64) {
     (stat.dev, stat.ino)
-}
-
-/// A chunk of extras, but those that are what the Source could not read,
-/// as `same` has them, which are returned apart.
-pub(super) fn without_aliases(
-    directory: &OwnedFd,
-    same: &HashSet<(u64, u64)>,
-    mut extras: Chunk,
-) -> (Chunk, Vec<Vec<u8>>) {
-    if same.is_empty() || extras.is_empty() {
-        return (extras, Vec::new());
-    }
-    let mut kept = Vec::new();
-    extras.retain(|(name, _)| {
-        let aliased = fsys::stat(directory, name).is_ok_and(|stat| same.contains(&identity(&stat)));
-        if aliased {
-            kept.push(name.clone());
-        }
-        !aliased
-    });
-    (extras, kept)
 }
 
 /// What a dry run of `sync` finds of a directory's extras.
@@ -749,7 +793,8 @@ pub(super) struct AsDeleted {
 
 /// The extras of a directory in a dry run of `sync`, as a run would delete
 /// them: what the rules leave out, what `-x` keeps, and what is the Source
-/// could not read under another name, left out, a chunk at a time. What a
+/// could not read under another name, left out, and what cannot be told not
+/// to be either, a chunk at a time. What a
 /// run would delete is counted to `reporter`, each extra with all under it,
 /// as [`remove::count`] counts, until `stopped`. `directory` is at `path`,
 /// from the root.
@@ -762,9 +807,19 @@ pub(super) fn as_deleted(
     reporter: &Reporter,
     stopped: &dyn Fn() -> bool,
 ) -> io::Result<AsDeleted> {
-    let same = aliases_of(directory, unreadable);
     let mut listed = Extras::new(&crate::sorted::Spill::default());
     let (mut kept, mut failures) = (Vec::new(), Vec::new());
+    let spared = match Spared::of(directory, unreadable, keep) {
+        Ok(spared) => spared,
+        Err(error) => {
+            failures.push((ALL, error));
+            return Ok(AsDeleted {
+                listed,
+                kept,
+                failures,
+            });
+        }
+    };
     loop {
         let chunk = extras.next_chunk(compare::CHUNK)?;
         if chunk.is_empty() {
@@ -775,10 +830,10 @@ pub(super) fn as_deleted(
             });
         }
         let chunk = not_left_out(path, chunk, keep);
-        let chunk = on_this_filesystem(directory, chunk, keep);
-        let (chunk, aliases) = without_aliases(directory, &same, chunk);
-        kept.extend(aliases);
-        for (name, is_directory) in chunk {
+        let sorted = spared.sort(chunk);
+        kept.extend(sorted.kept);
+        failures.extend(sorted.failures);
+        for (name, is_directory) in sorted.gone {
             let (mut under, mut result) = (0, Ok(()));
             if is_directory {
                 let counted = remove::count(
@@ -1190,7 +1245,7 @@ pub(super) fn clear_the_way(
     exists: bool,
     state: &State,
 ) -> Result<()> {
-    let Ok(stat) = fsys::stat(&directory, name) else {
+    let Some(stat) = in_the_way(&directory, name)? else {
         return Ok(());
     };
     if !exists {
@@ -1213,6 +1268,12 @@ pub(super) fn clear_the_way(
         }
     }
     Ok(())
+}
+
+/// The status of what is where `name` belongs in `directory`, if anything
+/// is. Where it cannot be told, nothing is replaced.
+pub(super) fn in_the_way(directory: impl AsFd, name: &[u8]) -> Result<Option<fsys::Meta>> {
+    found(directory, name).context("cannot tell what is where this belongs")
 }
 
 /// Why `copy` does not make what belongs where a directory is.
@@ -1345,6 +1406,32 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(state.latest_deleted(), Some(vec![b"data/x/".to_vec()]));
+    }
+
+    /// Where what is in the way cannot be looked at, nothing is replaced: in
+    /// a directory that may be listed, and not gone into.
+    #[test]
+    fn what_cannot_be_looked_at_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("f"), "f").unwrap();
+        let directory = fsys::open_root(root.as_os_str()).unwrap();
+        let clear = |name: &[u8]| clear_the_way(&directory, name, b"", true, &State::new(true));
+        clear(b"missing").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = clear(b"f").unwrap_err();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot tell what is where this belongs"),
+            "{error:#}"
+        );
     }
 
     #[test]

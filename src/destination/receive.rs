@@ -327,7 +327,7 @@ pub(super) fn read_manifest(
                             job.ownership,
                             prepared,
                             applying,
-                        );
+                        )?;
                         comparisons.submit_reserved(job.sequence, comparison)?;
                         Ok(true)
                     },
@@ -359,7 +359,7 @@ pub(super) fn read_manifest(
                                 })?;
                             let comparison = for_the_stats(
                                 place.path, entries, last, ownership, prepared, applying,
-                            );
+                            )?;
                             comparisons.submit(comparison)?;
                         }
                         Part::Batch {
@@ -642,11 +642,11 @@ fn for_the_stats(
     ownership: Arc<Ownership>,
     mut prepared: Prepared,
     applying: &Applying,
-) -> Comparison {
+) -> Result<Comparison> {
     if path.is_empty()
         && let Ok(Some(directory)) = &prepared.directory
     {
-        hold_root(directory, applying);
+        hold_root(directory, applying)?;
     }
     let let_in = prepared.let_in.is_some();
     if let Some(let_in) = prepared.let_in.take() {
@@ -657,14 +657,14 @@ fn for_the_stats(
             .expect("not poisoned")
             .insert(path.clone(), let_in);
     }
-    Comparison::Batch {
+    Ok(Comparison::Batch {
         path,
         entries,
         last,
         ownership,
         let_in,
         prepared,
-    }
+    })
 }
 
 /// A batch handed to a lane: its place among the comparisons, and what to
@@ -721,14 +721,16 @@ enum Comparison {
 /// Holds the root as the comparison opened it, for what is under it to be
 /// reached from it; and, with `-x`, takes its filesystem for the one
 /// nothing is deleted off. The root's first part is compared before any
-/// other, so before anything is deleted.
-fn hold_root(directory: &Arc<OwnedFd>, applying: &Applying) {
+/// other, so before anything is deleted; should its filesystem not be told,
+/// the transfer stops.
+fn hold_root(directory: &Arc<OwnedFd>, applying: &Applying) -> Result<()> {
     applying.dirs.hold_root(Arc::clone(directory));
-    if applying.state.one_file_system
-        && let Ok(stat) = crate::fsys::fstat(&**directory)
-    {
+    if applying.state.one_file_system {
+        let stat = crate::fsys::fstat(&**directory)
+            .with_context(|| format!("find what filesystem {} is on", applying.root.display()))?;
         let _ = applying.state.keep.device.set(stat.dev);
     }
+    Ok(())
 }
 
 /// An entry a directory is in the way of, in a dry run of `sync`.
@@ -774,17 +776,20 @@ fn in_the_way(
             verdicts.failures.push((entry.id, message));
             *verdict = Verdict::Same;
         };
+        match apply::in_the_way(directory, &entry.name) {
+            Ok(Some(stat)) if stat.kind == rustix::fs::FileType::Directory => {}
+            Ok(_) => continue,
+            Err(error) => {
+                fail(format!("{error:#}"));
+                continue;
+            }
+        }
         let Some(keep) = keep else {
             if apply::holds_something(directory, &entry.name) {
                 fail(format!("{:#}", apply::not_empty()));
             }
             continue;
         };
-        if !fsys::stat(directory, &entry.name)
-            .is_ok_and(|stat| stat.kind == rustix::fs::FileType::Directory)
-        {
-            continue;
-        }
         let mut deleted = Vec::new();
         let mut protected = false;
         match remove::count(

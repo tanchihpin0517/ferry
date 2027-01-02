@@ -1290,3 +1290,111 @@ fn a_scan_that_waits_for_the_manifests_window_goes_through() {
     assert_eq!(paths(&destination), paths(&source));
     assert_eq!(fs::read(destination.join("d07/f000")).unwrap(), b"changed");
 }
+
+/// What cannot be looked at, to tell whether it is to be kept, is not
+/// deleted, nor what holds it, and is said so: where the rules may leave it
+/// out, where `-x` may keep it, and where it may be what the Source could
+/// not read, by another name. The rest is deleted, and a dry run says the
+/// same.
+#[test]
+fn what_cannot_be_looked_at_is_not_deleted() {
+    struct Case {
+        what: &'static str,
+        args: &'static [&'static str],
+        source: &'static [&'static str],
+        /// What of the destination goes, of `old` or `new`, and stays.
+        gone: &'static [&'static str],
+        stays: &'static [&'static str],
+        said: &'static str,
+    }
+    let cases = [
+        Case {
+            what: "the rules, in an extra directory",
+            args: &["--exclude=odd/"],
+            source: &["same"],
+            gone: &["old/a/f", "old/b"],
+            stays: &["old/a/odd/keep"],
+            said: "cannot delete old/: a/odd in it could not be deleted: Input/output error",
+        },
+        Case {
+            what: "the rules, in a directory in a file's way",
+            args: &["--exclude=odd/"],
+            source: &["old"],
+            gone: &["old/a/f", "old/b"],
+            stays: &["old/a/odd/keep"],
+            said: "cannot copy old: a/odd in it could not be deleted: Input/output error",
+        },
+        Case {
+            what: "-x, in an extra directory",
+            args: &["-x"],
+            source: &["same"],
+            gone: &["old/a/f", "old/b"],
+            stays: &["old/a/odd/keep"],
+            said: "cannot delete old/: a/odd in it could not be deleted: Input/output error",
+        },
+        Case {
+            what: "-x, an extra directory itself",
+            args: &["-x"],
+            source: &["same"],
+            gone: &["old/b"],
+            stays: &["odd/keep"],
+            said: "cannot delete odd/: Input/output error",
+        },
+        Case {
+            what: "an extra that may be what the Source could not read",
+            args: &[],
+            source: &["same", "odd"],
+            gone: &[],
+            stays: &["odd", "old/b"],
+            said: "cannot delete in .: Input/output error",
+        },
+    ];
+    for case in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let (source, destination) = (temp.path().join("source"), temp.path().join("destination"));
+        let filled = [
+            (&source, case.source),
+            (&destination, case.gone),
+            (&destination, case.stays),
+        ];
+        for (root, tree) in filled {
+            for path in tree {
+                fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                fs::write(root.join(path), "x").unwrap();
+            }
+        }
+        let run = |dry: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ferry"))
+                .args(["sync", "--no-ui"])
+                .args(case.args)
+                .args(dry)
+                .args([&contents(&source), &destination])
+                .env("FERRY_TEST_STAT_FAILS", "odd")
+                .output()
+                .unwrap()
+        };
+        let dry = run(&["--dry-run"]);
+        let real = run(&[]);
+        for (output, which) in [(&dry, "a dry run"), (&real, "a run")] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let what = format!("{}, {which}: {stderr}", case.what);
+            assert_eq!(output.status.code(), Some(23), "{what}");
+            assert!(stderr.contains(case.said), "{what}");
+        }
+        let listing = String::from_utf8_lossy(&dry.stdout);
+        let listed = |path: &str| {
+            listing
+                .lines()
+                .filter_map(|line| line.strip_prefix("deleting "))
+                .any(|of| path == of || of.ends_with('/') && path.starts_with(of))
+        };
+        for path in case.gone {
+            assert!(!destination.join(path).exists(), "{}: {path}", case.what);
+            assert!(listed(path), "{}: {path}: {listing}", case.what);
+        }
+        for path in case.stays {
+            assert!(destination.join(path).exists(), "{}: {path}", case.what);
+            assert!(!listed(path), "{}: {path}: {listing}", case.what);
+        }
+    }
+}

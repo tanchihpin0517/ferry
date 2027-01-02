@@ -314,13 +314,15 @@ fn send_tree(
     stats: usize,
     listing: Listing,
 ) -> Result<()> {
-    // The root's filesystem, to stay on; one the root's cannot be had for
-    // is not stayed on.
-    let device = listing
-        .bounds
-        .one_file_system
-        .then(|| crate::fsys::fstat(&*root).ok().map(|stat| stat.dev))
-        .flatten();
+    // The root's filesystem, to stay on.
+    let device = match listing.bounds.one_file_system {
+        true => Some(
+            crate::fsys::fstat(&*root)
+                .context("find what filesystem the Source's root is on")?
+                .dev,
+        ),
+        false => None,
+    };
     send_tree_on(root, stop, sink, stats, listing, device)
 }
 
@@ -586,16 +588,26 @@ fn go_into(
     });
     drop(on);
     drop(parent);
+    // What it is as opened, where that decides whether it is gone into: one
+    // that cannot be told is not.
+    let avoid = listing.bounds.avoid;
+    let opened = opened.and_then(|directory| {
+        let found = match avoid.is_empty() && device.is_none() {
+            true => None,
+            false => Some(crate::fsys::fstat(&directory)?),
+        };
+        Ok((directory, found))
+    });
     match opened {
-        Ok(directory) if is_among(&directory, listing.bounds.avoid) => {
+        Ok((_, Some(found))) if avoid.contains(&found.key()) => {
             batches.submit(Job::Avoided { path })?;
             Ok(None)
         }
-        Ok(directory) if device.is_some_and(|device| is_open_elsewhere(&directory, device)) => {
+        Ok((_, Some(found))) if device.is_some_and(|device| found.dev != device) => {
             batches.submit(Job::Elsewhere { path })?;
             Ok(None)
         }
-        Ok(directory) => list(Arc::new(directory), path, batches, listing),
+        Ok((directory, _)) => list(Arc::new(directory), path, batches, listing),
         Err(error) => {
             batches.submit(Job::Unreadable { path, error })?;
             Ok(None)
@@ -654,9 +666,14 @@ fn list(
     let mut first = true;
     for listed in listed {
         let listed = listed.map_err(failed)?;
-        let is_directory = is_directory(&directory, &listed);
-        // Left out, it is neither statted nor gone into.
-        if bounds.leaves_out(&path, &listed.name, is_directory) {
+        let found = is_directory(&directory, &listed);
+        let is_directory = *found.as_ref().unwrap_or(&false);
+        let leaves_out = |is_directory| bounds.leaves_out(&path, &listed.name, is_directory);
+        // Left out, it is neither statted nor gone into. One that cannot be
+        // told what it is, is only if it is whatever it is: otherwise `sync`
+        // would delete what the Destination has of it.
+        let unknown = found.is_err_and(|error| !crate::remove::is_gone(&error));
+        if leaves_out(is_directory) && (!unknown || leaves_out(true)) {
             continue;
         }
         if is_directory {
@@ -700,14 +717,14 @@ fn list(
 
 /// Whether a listed name is a directory: as the listing says, or, where it
 /// does not say, as a stat of it does.
-fn is_directory(directory: &OwnedFd, entry: &Listed) -> bool {
-    match entry.file_type {
-        rustix::fs::FileType::Unknown => profile::wait(State::Stat, || {
-            fsys::stat(directory, &entry.name)
-                .is_ok_and(|stat| stat.kind == rustix::fs::FileType::Directory)
-        }),
-        file_type => file_type == rustix::fs::FileType::Directory,
-    }
+fn is_directory(directory: &OwnedFd, entry: &Listed) -> io::Result<bool> {
+    let file_type = match entry.file_type {
+        rustix::fs::FileType::Unknown => {
+            profile::wait(State::Stat, || fsys::stat(directory, &entry.name))?.kind
+        }
+        file_type => file_type,
+    };
+    Ok(file_type == rustix::fs::FileType::Directory)
 }
 
 /// Stats a batch's names, for a stat thread.
@@ -761,19 +778,10 @@ fn stat_batch(job: Job) -> Found {
 
 /// Whether `name` in `parent` is on another filesystem than `device`, as a
 /// stat that mounts nothing says: an automounter's mount point not mounted
-/// yet is not mounted to find out.
+/// yet is not mounted to find out. One that cannot be told is looked at
+/// again once it is open.
 fn is_elsewhere(parent: &OwnedFd, name: &[u8], device: u64) -> bool {
     fsys::stat(parent, name).is_ok_and(|stat| stat.dev != device)
-}
-
-/// Whether an open directory is on another filesystem than `device`.
-fn is_open_elsewhere(directory: &OwnedFd, device: u64) -> bool {
-    crate::fsys::fstat(directory).is_ok_and(|stat| stat.dev != device)
-}
-
-/// Whether an open directory is among `keys`.
-fn is_among(directory: &OwnedFd, keys: &[FileKey]) -> bool {
-    !keys.is_empty() && crate::fsys::fstat(directory).is_ok_and(|stat| keys.contains(&stat.key()))
 }
 
 /// An entry, with ID 0 until it is sent.

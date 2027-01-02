@@ -93,6 +93,10 @@ it, as rsync does by default. What SOURCE lists but cannot read is still in
 its listing, as unreadable: DESTINATION's entry of that name is left as it
 is, neither copied over nor deleted, and the path is reported. A directory
 SOURCE cannot list has nothing listed, so nothing in it is deleted either.
+Nor is anything in DESTINATION that Ferry cannot look at, as where a network
+filesystem fails for a moment, and so cannot tell whether the rules or `-x`
+keep it: it stays, with the directories that hold it, and is reported, and
+the exit status is 23.
 
 A transfer that stops partway may so leave DESTINATION with less than it
 had: what was deleted, and not yet what replaces it, as when a file moved
