@@ -604,7 +604,11 @@ the [figure in Scan](#1-scan).
   read's worth for each directory being emptied, and one deleter at a time
   deletes in a directory. One found not empty once emptied, as a
   filesystem may skip names while others are deleted, is read again from
-  its start, as long as the pass before read some names. Deleting a
+  its start, as long as the pass before read some names. What cannot be
+  deleted stays, with the directories that hold it, as what the rules keep
+  does, and the rest is deleted all the same, as rsync's is: each extra
+  fails once, by the first such path and how many more there are. Only
+  what stops the transfer stops the deletion too. Deleting a
   directory of two million empty files and 200,000 directories of one each
   took the Destination 142 to 164 MiB, where it took 394 to 396 MiB with
   each directory read whole, in as long; of the two million files alone,

@@ -48,6 +48,11 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   vanish before they are read.** Past 100,000 of them, it waited for ever:
   each was still counted among the files asked for and not come, and the
   Destination takes no more of the list while that many are.
+- **`sync` deletes the rest of an extra directory when something in it
+  cannot be deleted,** as rsync does, where it stopped at the first such
+  entry and left what it had not come to. The error still fails the
+  transfer, with 23, and now names what could not be deleted, and how many
+  more could not, on one line for each extra directory.
 
 ## [0.24.0] - 2026-11-20
 

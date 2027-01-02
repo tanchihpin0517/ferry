@@ -1366,6 +1366,25 @@ fn sync_one_file_system_deletes_nothing_on_another() {
     );
 }
 
+/// What cannot be deleted of an extra directory, here the point another
+/// filesystem is mounted on, stays with what holds it, and the rest goes:
+/// the exit status says so.
+#[test]
+fn sync_deletes_the_rest_of_what_cannot_all_be_deleted() {
+    if !can_mount() {
+        return;
+    }
+    same(SYNC, |source, destination| {
+        write(source.join("top"), b"t");
+        let mounted = mount_tmpfs(&destination.join("extra/sub/mount"));
+        write(destination.join("extra/sub/mount/inside"), b"i");
+        for name in ["a", "b", "z", "sub/a", "sub/z", "sub/other/a", "other/a"] {
+            write(destination.join("extra").join(name), b"e");
+        }
+        MOUNTS.with(|mounts| mounts.borrow_mut().push(mounted));
+    });
+}
+
 /// A transfer refused before it starts, as a directory onto a file, exits
 /// with 1, where rsync's exits with 3, which Ferry's `update --check` has.
 #[test]
