@@ -69,6 +69,18 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   entry and left what it had not come to. The error still fails the
   transfer, with 23, and now names what could not be deleted, and how many
   more could not, on one line for each extra directory.
+- **`--remote-join` no longer waits without end on a path with a round trip
+  of about 105 ms or more.** It opened up to eight streams, each a session
+  on the host, 11 with the rest, where `sshd` lets one connection have 10
+  unless told otherwise. It now opens at most four, and two between two
+  hosts; and to or from this machine, where `sshd` lets through fewer, as
+  its `MaxSessions` says, the transfer goes on with those.
+- **Nothing Ferry runs on a host logs in by itself any more.** Where the SSH
+  connection refused it a session, or was gone, `ssh` connected again, with
+  a key, maybe to another machine behind the same name, or asked for a
+  password in the middle of the transfer. And with `ControlMaster yes` in
+  `~/.ssh/config`, every `ssh` Ferry ran did so: five logins for a copy,
+  now one.
 
 ## [0.24.0] - 2026-11-20
 

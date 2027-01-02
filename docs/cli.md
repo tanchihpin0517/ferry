@@ -728,7 +728,13 @@ never during the transfer.
   else over channels, which run none, as `ssh -W` opens them: where `sshd`
   forwards to no Unix socket, to a port on loopback, each connection giving
   a secret first. Only with `--remote-join` does each connection run in a
-  session of its own.
+  session of its own. `sshd` lets one SSH connection have 10 at once, its
+  `MaxSessions`, unless told otherwise; Ferry then takes at most 9, and
+  goes on with fewer streams where it lets through fewer, down to one,
+  which takes 4 in all.
+- **No other login.** What Ferry runs on the host goes over this SSH
+  connection or fails: it never logs in again by itself, nor asks for a
+  password later.
 - **Everything goes over it.** The host's one session, which probes the
   host, installs Ferry, and becomes Ferry's monitor; the servers the
   monitor starts; and the transfer's streams all go over the host's one

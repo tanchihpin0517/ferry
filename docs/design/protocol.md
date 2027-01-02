@@ -384,6 +384,15 @@ the shell prints comes before the start mark, and the reader skips it;
 what the shell left running writes after it only into the protocol, which
 fails the transfer.
 
+Each such channel is a session, of which `sshd` lets through only so many,
+so the streams are at most four, or two between hosts; see
+[Connections](architecture.md#connections). To a server on a host from one
+on this machine, each stream's channel starts before either server gets
+`Proceed`: the client reads up to its start mark, and then `Proceed` says
+how many came. The client then writes the header on each, and hands the
+server on this machine its end, the header and a start mark of the
+client's in it.
+
 ## How a connection carries pipes
 
 Of the link, a control connection and a stream alone, once ready.

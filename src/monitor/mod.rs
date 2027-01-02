@@ -143,7 +143,11 @@ pub enum Role {
     /// that it got through: see [`Core::joined`]. One that ends before, or
     /// does not within the silence, fails the transfer, as that server would
     /// wait for it for nothing.
-    Stream,
+    Stream {
+        /// It is a session of the SSH connection, as where the stream joins
+        /// its server through the shell: `sshd` may refuse it for that.
+        session: bool,
+    },
     /// It does the work: a server, sudo's check, a fixture. Told to stop, it
     /// is sent SIGTERM; on a host that lost its connection, killed after the
     /// grace.
@@ -178,6 +182,8 @@ pub enum Cause {
         channel: ScopeId,
         worker: ScopeId,
         late: Option<Duration>,
+        /// As [`Role::Stream`] has it.
+        session: bool,
     },
     /// A host's connection was lost.
     Lost { host: ScopeId, how: Lost },
@@ -505,7 +511,7 @@ impl Core {
             },
             New::Process { role, .. } => What::Process {
                 role,
-                through: !matches!(role, Role::Channel | Role::Stream),
+                through: !matches!(role, Role::Channel | Role::Stream { .. }),
                 opened: now,
                 exited: false,
                 signalled: None,
@@ -605,6 +611,23 @@ impl Core {
         }
     }
 
+    /// A channel, answered at its far end, carries a stream from now on to
+    /// the worker it is under, which is yet to say that it has it: until
+    /// then, one that ends fails the transfer, as [`Role::Stream`] does.
+    /// Before, as a [`Role::Channel`], it is the client's to do without.
+    pub fn carries(&mut self, process: ScopeId, now: Instant) {
+        if let What::Process {
+            role,
+            opened,
+            exited: false,
+            ..
+        } = &mut self.scopes[process.0].what
+        {
+            *role = Role::Stream { session: true };
+            *opened = now;
+        }
+    }
+
     /// A worker said its streams are there, so that the channels that carry
     /// them got through: from now on, it ends as they break.
     pub fn joined(&mut self, worker: ScopeId) {
@@ -614,7 +637,7 @@ impl Core {
         *joined = true;
         for child in self.scopes[worker.0].children.clone() {
             if let What::Process {
-                role: Role::Stream,
+                role: Role::Stream { .. },
                 through,
                 ..
             } = &mut self.scopes[child.0].what
@@ -759,7 +782,8 @@ impl Core {
         }
         *exited = true;
         let role = *role;
-        let cut_short = role == Role::Stream && !*through && !(killed && signalled.is_some());
+        let cut_short =
+            matches!(role, Role::Stream { .. }) && !*through && !(killed && signalled.is_some());
         if let Some(parent) = self.scopes[process.0].parent
             && matches!(self.scopes[parent.0].what, What::Worker { .. })
         {
@@ -786,10 +810,18 @@ impl Core {
         late: Option<Duration>,
         now: Instant,
     ) {
+        let session = matches!(
+            self.scopes[channel.0].what,
+            What::Process {
+                role: Role::Stream { session: true },
+                ..
+            }
+        );
         let cause = Cause::Unjoined {
             channel,
             worker,
             late,
+            session,
         };
         if let Some(Reason::Failed(Cause::Failed { worker: other, .. })) =
             &self.scopes[ROOT.0].ending
@@ -975,7 +1007,7 @@ impl Core {
             .iter()
             .filter_map(|(id, scope)| match scope.what {
                 What::Process {
-                    role: Role::Stream,
+                    role: Role::Stream { .. },
                     through: false,
                     exited: false,
                     opened,

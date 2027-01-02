@@ -639,6 +639,18 @@ runs on the host.
   `ClearAllForwardings=yes`, `PermitLocalCommand=no`, and `ForwardX11=no`,
   as its sessions run their own commands and need no forwarding, and
   `ConnectTimeout=10` unless `ssh -G` shows one of yours.
+- **What goes through the master never logs in by itself.** Where the
+  master is gone, or refuses a session, as `sshd` does past its
+  `MaxSessions`, `ssh` would connect anew, with a key, or asking for a
+  password: a second connection, maybe to another machine. And with
+  `ControlMaster yes` in your configuration, `ssh` never shares a master at
+  all. So every `ssh` but the `ssh -N` that logs in gets `ControlMaster=no`,
+  `BatchMode=yes` and `PreferredAuthentications=none`, and
+  `ProxyCommand=false`, which connects to nothing: it goes through the
+  master, or fails at once. A `ProxyCommand` takes the place of a
+  `ProxyJump`, and stops `CanonicalizeHostname`, and both are in what `%C`
+  stands for; so where `ssh -G` shows either, it is also given the path of
+  the master's socket, as `ssh -G` says it with the options of the login.
 - **Everything on a host goes over its one SSH connection.** A host name may
   lead to several machines, as a cluster's login nodes behind one name do,
   and each new SSH connection may land on another: a stream over a second
@@ -683,7 +695,8 @@ runs on the host.
   how many: each a channel over the host's SSH connection to a server on a
   host, or a socket pair to one on this machine. Each says its number
   first, in its header, with the level its pipes are compressed at, and
-  the server takes them all before its peer starts.
+  the server takes them all before its peer starts. With `--remote-join`
+  there are fewer; see below.
 - **The stream reaches its servers with no shell.** Once a server is
   running, it waits on a Unix socket in a private directory on the host,
   named by a random token, both learned over its control connection. On a
@@ -721,7 +734,20 @@ runs on the host.
   the monitor, or the server, through its socket. Such a channel runs
   through the user's shell, and only what the shell prints before the
   start mark is kept out: what it leaves running may still write into it.
-  So it is not done unasked, and it costs a session each. A joining
+  So it is not done unasked, and it costs a session each, of the 10
+  `sshd` lets one connection have, its `MaxSessions`, unless told
+  otherwise. Three go to the first session, the link, and a server, one
+  more to a watch's watcher, and your own ControlMaster may carry shells
+  of yours. So a transfer then has at most four streams; between two
+  hosts, two, or one where two names lead to one SSH connection. Where
+  `sshd` lets through fewer, or one does not start within the silence, the
+  transfer goes on with those that did: to or from this machine, the
+  streams' channels start before the servers are
+  told how many there are, and the client reads each one's start mark, and
+  writes it again. With none, preparing fails, naming `MaxSessions`.
+  Between two hosts, where each channel's output is the other's input, the
+  client reads no mark, and any stream refused, or not there within the
+  silence, fails the transfer. A joining
   process stays until what it joined is done with what it handed over, as
   sshd closes a session's input once its process exits; so the stream ends
   with its pipes' ends, not as the channel closes, and the monitor stays as
