@@ -238,9 +238,9 @@ two servers, goes through one module, the **transport**. Its principles:
    SSH connection, and each stream is a channel of it, or, between two
    hosts, a channel of each, joined; with both servers on this machine, a
    socket pair. One channel carries at most its window, 2 MiB, each round
-   trip, so a transfer has one stream for each 15 ms of the round trip to
+   trip, so a transfer has one stream for each 2 ms of the round trip to
    its farthest host, as the link to Ferry's monitor there times it, from
-   one to eight: K = min(8, max(1, ⌈RTT ÷ 15 ms⌉)), one on this machine.
+   one to eight: K = min(8, max(1, ⌈RTT ÷ 2 ms⌉)), one on this machine.
    The first carries every pipe; the data's bytes are cut into chunks of
    at most 2 MiB, each whole on any of the streams, numbered, and put back
    in order by the reader's transport. A chunk's number comes off the
@@ -604,10 +604,41 @@ trip: about 17 MB/s at 120 ms. A TCP connection, for its part, is held back
 by congestion control and losses, whatever its channels. On a path with a
 long round trip, the data's chunks so go over several channels of the
 one SSH connection, which need no login, so that the window is not the
-limit; on a short one, as to fatcat (1.7 ms) or nano4 (6.5 ms), there is
-one, as more were no faster there. The heartbeat waits behind all of them
-in the one TCP connection, which the data coming meanwhile covers; see
-[Monitors](#monitors).
+limit. The heartbeat waits behind all of them in the one TCP connection,
+which the data coming meanwhile covers; see [Monitors](#monitors).
+
+**Decided** (2027-01-02): a stream for each 2 ms, where it was for each
+15 ms, which filled 1 Gbit/s alone. A window each 2 ms is about 1 GB/s, as
+much as the one core an SSH connection is ciphered on carries, with
+`aes128-gcm`; up to about 1 ms, where that core is the limit, there is one.
+Measured pushing 1 GiB over a simulated 10 Gbit/s, in MB/s, the medians of
+two or three rounds in turn, the streams now chosen in bold:
+
+| Round trip | TCP buffers | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| 0.2 ms | default | **940** | 966 | | 1002 | 910 |
+| 1 ms | default | **944** | 978 | | 961 | 810 |
+| 2 ms | default | 788 | **995** | | 902 | 791 |
+| 3 ms | default | 568 | **748** | 723 | 701 | 616 |
+| 5 ms | default | 363 | 483 | **481** | 466 | 421 |
+| 5 ms | to 64 MiB | 362 | 660 | **896** | 934 | 902 |
+| 14 ms | default | 137 | 183 | 183 | 182 | **185** |
+| 14 ms | to 64 MiB | 137 | 264 | 376 | 476 | **732** |
+
+With the system's default TCP buffers, they are the limit from some 3 ms
+on. What it costs is on slow connections: each stream has some data waiting
+in `ssh`, which all else on the connection waits behind. At 20 ms, where
+there were two and are now eight, pushing:
+
+| | 50 Mbit/s | 10 Mbit/s | 2 Mbit/s |
+|---|---|---|---|
+| A shell's echo, on the same connection | 0.42 → 0.45 s | 0.90 → 1.07 s | 3.0–3.6 → 4.1 s |
+| The heartbeat's delay, at most | 0.42 → 0.49 s | 0.92 → 1.22 s | 3.3–3.6 → 4.5 s |
+| From Ctrl-C to the end | 0.7 → 1.0 s | 2.0 → 2.3 s | 6.5–7.4 → 9.2 s |
+
+From about 100 ms on, there were seven or eight before. How fast the
+connection is would say more than its round trip alone, but is not known
+before the data goes.
 
 ## Connections
 

@@ -101,7 +101,7 @@ events made up, it takes 200,000 small files, from their comparison to
 their names, in 0.13 s of its own time. The peers write their
 [pipes](architecture.md#transport), and the transport sends them over the
 streams the client made between the two servers, as many as the round trip
-to the farthest host needs, one for each 15 ms of it, up to eight, a pump
+to the farthest host needs, one for each 2 ms of it, up to eight, a pump
 for each: the first carries every pipe, and the data's chunks go on any;
 the other side reads each stream, a thread for each, which never waits for
 a peer, and puts the data's chunks back in order. A pipe that ends without

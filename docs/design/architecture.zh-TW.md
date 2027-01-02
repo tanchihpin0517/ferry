@@ -92,7 +92,7 @@ watcher 怎麼監看：
 1. **兩種 connection，兩者都是抽象的。** 透過 transport，client 開啟 **control connection**，每一條通往遠端的一個程式，用於準備與追蹤 server；見下文。它也建立兩個 server 之間的 **stream**，交給它們。SSH 的任何細節都不會外露，transport 也不知道程式是什麼：Ferry 安裝在哪裡、token 代表什麼，由元件自己說明。
 2. **連線 ready 之後攜帶 pipe，一種內容一條。** **pipe** 單向、依序、可靠：程式有什麼就寫什麼，像寫檔一樣，另一端讀到什麼就是什麼，自己切出一筆筆記錄。一端寫出的，另一端依寫出的順序讀到：不會遺失、多出、重複或損毀。否則就是連線斷了，傳輸失敗。ready 之前，對面的程式與設定都還不確定，連線原樣攜帶它的位元組；見[開啟即準備](#transport)。一條連線有哪些 pipe，由它的種類決定，兩端又是同一個 build：stream 有 control（雙向）、manifest 與 data（Source 寫）、answers（Destination 寫）；control connection 有 control（雙向）與 reports（server 寫）；到 host 的 monitor 的連結只有 control。見 [pipe 攜帶什麼](protocol.zh-TW.md#pipe-攜帶什麼)。不攜帶 pipe 的連線，是對面不是 Ferry、還不是、或誰都能寫的：host 的第一個 session（經過登入 shell）、sudo 的檢查、`ferry test` 的 fixture，以及 server 的生命線，即它的標準錯誤。
 3. **它唯一的目標是速度。** 在此保證之內，transport 盡可能快地搬運資料：途中不確認、不保留。一個 frame 放多少、什麼時候送、和什麼交錯、壓不壓縮、對方還收不收得下，都是 transport 的事，程式看不到。
-4. **stream 的條數照往返時間需要。** 一個 host 只有一條 SSH connection，每條 stream 都是它上面的一條 channel；兩邊都在 host 上時，是兩邊各一條 channel 接起來；兩個 server 都在本機時，是一對 socket。一條 channel 每個往返最多送它的 window，2 MiB，所以一次傳輸對最遠的 host 的往返時間（由連到那裡 Ferry 的 monitor 的連結量）每 15 ms 一條，一到八條：K = min(8, max(1, ⌈RTT ÷ 15 ms⌉))，本機一條。第一條帶每一條 pipe；data 的 bytes 切成最多 2 MiB 的塊，每塊整個走任一條 stream，帶著編號，由讀的一方的 transport 照編號排回。塊的編號從線路上來，不信任。這些 stream 都走同一條 TCP 連線，所以一起斷，任何一條斷了，傳輸就失敗。
+4. **stream 的條數照往返時間需要。** 一個 host 只有一條 SSH connection，每條 stream 都是它上面的一條 channel；兩邊都在 host 上時，是兩邊各一條 channel 接起來；兩個 server 都在本機時，是一對 socket。一條 channel 每個往返最多送它的 window，2 MiB，所以一次傳輸對最遠的 host 的往返時間（由連到那裡 Ferry 的 monitor 的連結量）每 2 ms 一條，一到八條：K = min(8, max(1, ⌈RTT ÷ 2 ms⌉))，本機一條。第一條帶每一條 pipe；data 的 bytes 切成最多 2 MiB 的塊，每塊整個走任一條 stream，帶著編號，由讀的一方的 transport 照編號排回。塊的編號從線路上來，不信任。這些 stream 都走同一條 TCP 連線，所以一起斷，任何一條斷了，傳輸就失敗。
 5. **它加的東西都在內部。** 每條 pipe 的結束（寫的一方關掉它時送出）與還回去的窗口，都是 transport 自己的 frame，由另一端的 transport 拿掉，程式看不到。pipe 的 sync（對面的程式把之前寫的都讀出來之後才返回）在 2026-11-20 拿掉了，因為 Ferry 沒有地方用到它。
 6. **它不讀取所攜帶的內容。** 對 transport 而言，pipe 的 bytes 不論裝什麼都一樣；它分辨不出錯誤與資料。誰先走，看的是它在哪條 pipe 上。
 7. **連線斷了，它就失敗。** pipe 在它的結束到達之前就結束（因為連線結束了），或連線讀取失敗，這條 pipe 就算斷了；讀它的程式因此失敗，傳輸也跟著失敗。pipe 上的每個等待，包括寫的一方等窗口，都在一個 [Scope](#monitor) 裡，Scope 一結束就返回：連線被當成斷了、它的 host 失去連線，或傳輸被停下。沉默不會讓它斷：程式可以一直等、什麼都不說，看它的工作要多久。不會重建連線：中斷的傳輸再執行一次，做過的會略過。
@@ -152,7 +152,30 @@ watcher 怎麼監看：
 - **壓縮之前，把一條 pipe 的 bytes 攢一段時間，例如 50 ms。** 快速連線上，每次 flush 之後都要等，什麼都換不到；慢速連線上壓得較好；見[壓縮](pipeline.zh-TW.md#壓縮)。
 - **gRPC、HTTP/2、QUIC。** RPC 框架帶著自己的分框與 async runtime，而 Ferry 的訊息自己分框，執行緒是會阻塞的。QUIC 要每個 host 開一個 UDP 的 port，但連線一律由 client 建立；它也需要 async runtime，UDP 比 TCP 更常被擋，一條連線的封包在使用者空間處理，CPU 成本高。
 
-**已決定**（2026-10-26）。SSH connection 的一條 channel 只能有一定量的未確認資料，即它的 window，在 OpenSSH 中為 2 MiB（`CHAN_SES_WINDOW_DEFAULT`），因此每個往返最多只能攜帶一個 window 的資料：在 120 ms 時約為 17 MB/s。至於 TCP 連線，無論其 channel 有多少，都會受壅塞控制與封包遺失所限。所以在往返時間長的路徑上，data 的塊分走同一條 SSH connection 上的幾條 channel，不需要登入，window 就不再是限制；在短的路徑上，例如到 fatcat（1.7 ms）或 nano4（6.5 ms），只有一條，因為多開在那裡並沒有比較快。心跳排在它們全部後面、同一條 TCP 連線裡，那段時間由送來的資料代替它；見 [Monitor](#monitor)。
+**已決定**（2026-10-26）。SSH connection 的一條 channel 只能有一定量的未確認資料，即它的 window，在 OpenSSH 中為 2 MiB（`CHAN_SES_WINDOW_DEFAULT`），因此每個往返最多只能攜帶一個 window 的資料：在 120 ms 時約為 17 MB/s。至於 TCP 連線，無論其 channel 有多少，都會受壅塞控制與封包遺失所限。所以在往返時間長的路徑上，data 的塊分走同一條 SSH connection 上的幾條 channel，不需要登入，window 就不再是限制。心跳排在它們全部後面、同一條 TCP 連線裡，那段時間由送來的資料代替它；見 [Monitor](#monitor)。
+
+**已決定**（2027-01-02）：每 2 ms 一條；之前是每 15 ms 一條，只填得滿 1 Gbit/s。每 2 ms 一個 window 約為 1 GB/s，正是一條 SSH connection 加密用的那一個核心以 `aes128-gcm` 送得了的量；約 1 ms 以內，限制就是那個核心，只有一條。在模擬的 10 Gbit/s 上推送 1 GiB，單位 MB/s，輪流跑兩到三輪取中位數，粗體是現在選的條數：
+
+| 往返時間 | TCP 緩衝 | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| 0.2 ms | 預設 | **940** | 966 | | 1002 | 910 |
+| 1 ms | 預設 | **944** | 978 | | 961 | 810 |
+| 2 ms | 預設 | 788 | **995** | | 902 | 791 |
+| 3 ms | 預設 | 568 | **748** | 723 | 701 | 616 |
+| 5 ms | 預設 | 363 | 483 | **481** | 466 | 421 |
+| 5 ms | 最大 64 MiB | 362 | 660 | **896** | 934 | 902 |
+| 14 ms | 預設 | 137 | 183 | 183 | 182 | **185** |
+| 14 ms | 最大 64 MiB | 137 | 264 | 376 | 476 | **732** |
+
+系統預設的 TCP 緩衝，從約 3 ms 起就是它在限制。代價在慢的連線上：每條 stream 都有一些資料在 `ssh` 裡等著送，連線上的其他東西都排在後面。20 ms 時，以前兩條，現在八條，推送：
+
+| | 50 Mbit/s | 10 Mbit/s | 2 Mbit/s |
+|---|---|---|---|
+| 同一條連線上的 shell，打字到回應 | 0.42 → 0.45 s | 0.90 → 1.07 s | 3.0–3.6 → 4.1 s |
+| 心跳最多晚多久 | 0.42 → 0.49 s | 0.92 → 1.22 s | 3.3–3.6 → 4.5 s |
+| 從 Ctrl-C 到結束 | 0.7 → 1.0 s | 2.0 → 2.3 s | 6.5–7.4 → 9.2 s |
+
+約 100 ms 以上，以前就有七、八條。連線有多快，比只看往返時間更說明問題，但資料送出之前並不知道。
 
 ## Connection
 

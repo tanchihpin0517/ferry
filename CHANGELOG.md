@@ -42,6 +42,14 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   `--watch`, which is three round trips sooner; and a host alone in its
   transfer, with this build there, becomes Ferry's monitor without waiting
   for the client.
+- **A fast network with a round trip of more than about 2 ms is used
+  better:** a transfer has a stream for each 2 ms of it, up to eight as
+  before, where it had one for each 15 ms. Over a simulated 10 Gbit/s, 1 GiB
+  went at 481 MB/s rather than 363 at 5 ms, and 185 rather than 137 at
+  14 ms; with TCP buffers of up to 64 MiB, which the system sets, at 896
+  rather than 362, and 732 rather than 137. On a slow connection, a shell
+  that shares it, and Ctrl-C, wait a little longer: at 2 Mbit/s and 20 ms,
+  Ctrl-C took 9 s, where it took 7.
 
 ### Fixed
 
