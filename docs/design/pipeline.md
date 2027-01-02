@@ -615,7 +615,14 @@ the [figure in Scan](#1-scan).
   deleted stays, with the directories that hold it, as what the rules keep
   does, and the rest is deleted all the same, as rsync's is: each extra
   fails once, by the first such path and how many more there are. Only
-  what stops the transfer stops the deletion too. Deleting a
+  what stops the transfer stops the deletion too. What cannot be looked at,
+  to tell whether the rules, `-x`, or the Source's root keep it, is not
+  deleted, and fails so: a `stat` that failed once, with `EIO`, was taken to
+  say that it was no directory, or on no other filesystem, and a directory
+  the rules keep, or a mount point's files, went, with no word and an exit
+  status of 0. A directory is looked at again as it is opened, by its
+  descriptor, as another may have taken its name, or been mounted there,
+  since. Deleting a
   directory of two million empty files and 200,000 directories of one each
   took the Destination 142 to 164 MiB, where it took 394 to 396 MiB with
   each directory read whole, in as long; of the two million files alone,
@@ -644,6 +651,8 @@ the [figure in Scan](#1-scan).
   directory that is the Source's root, and no deletion removes one of them,
   at any depth: either stops the transfer, as a mount that puts one root
   inside the other would otherwise have the Destination delete the Source.
+  One that cannot be told not to be the Source's root is not gone into
+  either, and fails.
 - **Quick check.** A file with the same size and mtime is skipped, as in
   rsync's quick check. mtimes are compared in whole seconds by default, as
   rsync does, so that filesystems and tools that keep coarser times do not

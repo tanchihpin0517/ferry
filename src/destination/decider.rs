@@ -2233,7 +2233,8 @@ pub(super) fn said_kept(shown: &Shown, path: &[u8], kept: &[Vec<u8>]) -> Vec<Str
 /// Tells what became of the extras of the directory at `directory` that
 /// could not be deleted, each with why: one on another filesystem is warned
 /// of, one that cannot be deleted fails alone, but one to protect, or a
-/// drive full or read-only, stops the transfer.
+/// drive full or read-only, stops the transfer. One with no name is all of
+/// them.
 pub(super) fn tell_deleted(
     shown: &Shown,
     directory: &[u8],
@@ -2241,7 +2242,10 @@ pub(super) fn tell_deleted(
     commands: &mut Vec<Command>,
 ) -> Result<()> {
     for ((name, is_directory), error) in failures {
-        let path = manifest::join(directory, &name);
+        let (path, what) = match name.is_empty() {
+            true => (directory.to_vec(), "delete in"),
+            false => (manifest::join(directory, &name), "delete"),
+        };
         let named = || shown.path(&path, is_directory).printable();
         match errors::io_means(&error, Met::Deleting) {
             // What else it held is deleted; it stays, as rsync's `-x` keeps
@@ -2252,9 +2256,9 @@ pub(super) fn tell_deleted(
             ))),
             Means::Protected => bail!("will not delete {}: {error}", named()),
             // Nothing more could be deleted.
-            Means::Stops => bail!("cannot delete {}: {error}", named()),
+            Means::Stops => bail!("cannot {what} {}: {error}", named()),
             _ => {
-                let said = format!("cannot delete {}: {error}", named());
+                let said = format!("cannot {what} {}: {error}", named());
                 commands.push(Command::Fail {
                     said: Some(said),
                     result: Answer::NotDeleted {

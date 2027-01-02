@@ -322,6 +322,8 @@ impl Listing {
 
 enum Opened {
     Missing,
+    /// It is the Source's root, and was not gone into.
+    SourceRoot,
     Open(Arc<OwnedFd>),
     /// It could not be opened, though it may be there.
     Failed(io::ErrorKind, String),
@@ -460,7 +462,7 @@ impl Comparing {
             );
         }
         let directory = match &frame.directory {
-            Opened::Missing => Ok(None),
+            Opened::Missing | Opened::SourceRoot => Ok(None),
             Opened::Open(directory) => Ok(Some(Arc::clone(directory))),
             Opened::Failed(kind, message) => Err(io::Error::new(*kind, message.clone())),
         };
@@ -493,7 +495,9 @@ impl Comparing {
                 present
             }
             (Opened::Open(_), None) => vec![true; entries.len()],
-            (Opened::Missing | Opened::Failed(..), _) => vec![false; entries.len()],
+            (Opened::Missing | Opened::SourceRoot | Opened::Failed(..), _) => {
+                vec![false; entries.len()]
+            }
         };
         let mut extras = None;
         let mut unreadable = Vec::new();
@@ -549,30 +553,48 @@ impl Comparing {
             })
         };
         // The Source's root, here, is never gone into: looked at before it is
-        // opened, so that it is not let into either.
+        // opened, so that it is not let into either, and as it is opened, as
+        // it may have come there since. One that cannot be told not to be it
+        // is not gone into.
         let source_root = self.source_root;
-        let is_source_root = |stat: io::Result<Meta>| {
-            source_root.is_some_and(|key| stat.is_ok_and(|stat| stat.key() == key))
-        };
-        let mut refused = false;
+        let unless_source_root =
+            |stat: &dyn Fn() -> io::Result<Meta>, open: &mut dyn FnMut() -> Opened| {
+                let Some(key) = source_root else {
+                    return open();
+                };
+                match stat() {
+                    Ok(stat) if stat.key() == key => return Opened::SourceRoot,
+                    Err(error) if !is_missing(&error) => {
+                        return Opened::Failed(error.kind(), error.to_string());
+                    }
+                    _ => {}
+                }
+                let opened = open();
+                let Opened::Open(directory) = &opened else {
+                    return opened;
+                };
+                match fsys::fstat(&**directory) {
+                    Ok(stat) if stat.key() == key => Opened::SourceRoot,
+                    Ok(_) => opened,
+                    Err(error) => Opened::Failed(error.kind(), error.to_string()),
+                }
+            };
         let opened = if path.is_empty() {
             let root = OsStr::from_bytes(&self.root);
             let a_directory =
                 |stat: io::Result<Meta>| stat.is_ok_and(|stat| stat.kind == FileType::Directory);
             if self.placed && !a_directory(fsys::lstat_root(root)) {
                 Opened::Missing
-            } else if is_source_root(fsys::stat_root(root)) {
-                refused = true;
-                Opened::Missing
-            } else if let_in {
-                open(|| {
-                    opening(interrupt::let_in(
-                        || fsys::open_root_to_work_in(root),
-                        |root| Reached::Open(Arc::clone(root)),
-                    ))
-                })
             } else {
-                open(|| fsys::open_root(root).map(Arc::new))
+                unless_source_root(&|| fsys::stat_root(root), &mut || match let_in {
+                    true => open(|| {
+                        opening(interrupt::let_in(
+                            || fsys::open_root_to_work_in(root),
+                            |root| Reached::Open(Arc::clone(root)),
+                        ))
+                    }),
+                    false => open(|| fsys::open_root(root).map(Arc::new)),
+                })
             }
         } else {
             let name = manifest::parent_and_name(path).map_or(path, |(_, name)| name);
@@ -580,7 +602,7 @@ impl Comparing {
             match parent.as_mut().and_then(|parent| parent.as_mut()) {
                 None => Opened::Missing,
                 Some(parent) => match &parent.directory {
-                    Opened::Missing => Opened::Missing,
+                    Opened::Missing | Opened::SourceRoot => Opened::Missing,
                     Opened::Failed(kind, message) => Opened::Failed(*kind, message.clone()),
                     // Listed as something else, or not at all: it is missing.
                     Opened::Open(_)
@@ -589,26 +611,34 @@ impl Comparing {
                     {
                         Opened::Missing
                     }
-                    Opened::Open(directory) if is_source_root(fsys::stat(&**directory, name)) => {
-                        refused = true;
-                        Opened::Missing
-                    }
-                    Opened::Open(directory) if let_in => open(|| {
-                        opening(interrupt::let_in(
-                            || fsys::open_directory_to_work_in(&**directory, name),
-                            |opened| match self.opened.get() {
-                                Some(root) => Reached::Under(Arc::clone(root), path.to_vec()),
-                                None => Reached::Open(Arc::clone(opened)),
-                            },
-                        ))
-                    }),
                     Opened::Open(directory) => {
-                        open(|| fsys::open_directory(&**directory, name).map(Arc::new))
+                        unless_source_root(&|| fsys::stat(&**directory, name), &mut || match let_in
+                        {
+                            true => open(|| {
+                                opening(interrupt::let_in(
+                                    || fsys::open_directory_to_work_in(&**directory, name),
+                                    |opened| match self.opened.get() {
+                                        Some(root) => {
+                                            Reached::Under(Arc::clone(root), path.to_vec())
+                                        }
+                                        None => Reached::Open(Arc::clone(opened)),
+                                    },
+                                ))
+                            }),
+                            false => {
+                                open(|| fsys::open_directory(&**directory, name).map(Arc::new))
+                            }
+                        })
                     }
                 },
             }
         };
+        // Not gone into, it is let into no more.
+        if !matches!(opened, Opened::Open(_)) {
+            was_let_in = None;
+        }
         let mut frame = Frame {
+            refused: matches!(opened, Opened::SourceRoot),
             directory: opened,
             listed: None,
             subdirectories: Keyed::new(&self.spill),
@@ -616,7 +646,6 @@ impl Comparing {
             extras: self.delete.then(|| Extras::new(&self.spill)),
             unreadable: Vec::new(),
             let_in: was_let_in,
-            refused,
         };
         if let Opened::Open(directory) = &frame.directory {
             if path.is_empty() {
@@ -645,7 +674,9 @@ fn open(opening: impl FnOnce() -> io::Result<Arc<OwnedFd>>) -> Opened {
 }
 
 /// An entry the Source does not have, and whether it is a directory: as its
-/// listing says, or, where that does not say, as a stat of it does.
+/// listing says, or, where that does not say, as a stat of it does. One that
+/// stat fails for is taken for none, which is found out as it is deleted:
+/// unlinking it refuses a directory, which is then looked at again.
 fn extra(directory: &OwnedFd, listed: &Listed) -> (Vec<u8>, bool) {
     let is_directory = match listed.file_type {
         FileType::Unknown => {
