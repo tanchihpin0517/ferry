@@ -163,7 +163,7 @@ fn put_echo_back() {
     if let Some(settings) = ECHOING.lock().expect("not poisoned").take()
         && let Ok(terminal) = File::options().read(true).write(true).open("/dev/tty")
     {
-        let _ = termios::tcsetattr(&terminal, OptionalActions::Now, &settings);
+        crate::terminal::put_back(&terminal, &settings);
     }
 }
 

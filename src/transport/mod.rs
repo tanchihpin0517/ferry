@@ -46,7 +46,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rustix::termios::{self, OptionalActions};
 
 pub use join::{Joining, STRAIGHT, join, listen};
 
@@ -614,13 +613,13 @@ fn log_in(ssh: &Ssh, scope: &Scope) -> Result<Option<Holder>> {
         }
         bail!("{}: {which} failed: {error:#}", ssh.host());
     };
-    let settings = termios::tcgetattr(&terminal);
+    let settings = crate::terminal::settings(&terminal);
     let asked = hold(up, ssh.hold(), false, scope, wait);
     // One killed as it asked leaves the terminal's echo off.
     if asked.is_err()
-        && let Ok(settings) = settings
+        && let Some(settings) = settings
     {
-        let _ = termios::tcsetattr(&terminal, OptionalActions::Now, &settings);
+        crate::terminal::put_back(&terminal, &settings);
     }
     asked.with_context(|| {
         format!(
