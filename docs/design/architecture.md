@@ -1005,8 +1005,11 @@ and each host, the top of what Ferry runs there. The peers know none of it.
 | Ctrl-Z | Stops the client alone: the hosts stop hearing its heartbeat, and after 30 seconds take it for gone. |
 
 A question to the user, whether to install on a host or to sync into a home
-directory, waits as long as it takes, but ends at the first Ctrl-C, `SIGTERM`
-or `SIGHUP`.
+directory, or for `sudo`'s password, waits as long as it takes, but ends at
+the first Ctrl-C, `SIGTERM` or `SIGHUP`, as does all of logging in: reading
+your SSH configuration, asking whether a ControlMaster is up, and an `ssh`
+that asks in the terminal. Nothing is asked again after, and the terminal's
+echo is put back.
 
 ### What the user is told
 

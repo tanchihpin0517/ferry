@@ -6,14 +6,18 @@
 //! terminal, because `ssh` reads it from there rather than from its input.
 
 use std::fs::{self, DirBuilder};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+use rustix::event::PollFlags;
 
+use super::child::Child;
+use super::scope::Scope;
 use crate::home;
+use crate::profile::State;
 use crate::remote::shell;
 
 /// The longest Unix socket path macOS accepts, which is shorter than Linux's.
@@ -177,31 +181,52 @@ fn words(value: &str) -> Option<Vec<String>> {
 }
 
 /// What your own SSH configuration sets for `host`, as `ssh -G` reads it;
-/// nothing, where it cannot be read.
-pub fn configured(host: &str) -> Configured {
-    let output = program()
+/// nothing, where it cannot be read. It may take long, as a `Match exec` of
+/// yours runs a command: once `scope` ends, it is ended, and this fails.
+pub fn configured(host: &str, scope: &Scope) -> Result<Configured> {
+    let mut command = program();
+    crate::interrupt::unblock_in_child(&mut command)
         .args(["-G", "--", host])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        return Configured::default();
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = Child::spawn(&mut command, None) else {
+        return Ok(Configured::default());
     };
-    if !output.status.success() {
-        return Configured::default();
+    let mut output = child.stdout.take().expect("piped");
+    let mut said = Vec::new();
+    let read = loop {
+        let waited = scope.wait(&output, PollFlags::IN, None, State::Work);
+        if let Err(error) = waited {
+            break Err(error);
+        }
+        let mut part = [0; 8192];
+        match output.read(&mut part) {
+            Ok(0) => break Ok(()),
+            Ok(read) => said.extend_from_slice(&part[..read]),
+            Err(error) => break Err(error),
+        }
+    };
+    if read.is_err() {
+        child.kill();
     }
-    let options = String::from_utf8_lossy(&output.stdout);
+    let status = child.wait();
+    scope.check()?;
+    if read.is_err() || !status.success() {
+        return Ok(Configured::default());
+    }
+    let options = String::from_utf8_lossy(&said);
     let option = |name: &str| {
         options.lines().find_map(|line| {
             let (key, value) = line.split_once(' ')?;
             (key == name).then(|| value.trim().to_owned())
         })
     };
-    Configured {
+    Ok(Configured {
         yours: option("controlmaster").is_some_and(|value| value != "false" && value != "no")
             && option("controlpath").is_some_and(|value| value != "none"),
         connect_timeout: option("connecttimeout").is_some_and(|value| value != "none"),
-    }
+    })
 }
 
 /// Options for a ControlMaster of Ferry's own: the first `ssh` becomes the

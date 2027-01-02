@@ -1,0 +1,366 @@
+//! A Ctrl-C, or SIGTERM, while Ferry prepares a transfer: as it reads your
+//! SSH configuration, asks whether a ControlMaster is up, logs in, quietly
+//! or asking in the terminal, and asks for `sudo`'s password. The first
+//! stops it, nothing is asked again, and the terminal's echo is back. Each
+//! Ferry here runs in a terminal of its own, a pseudo-terminal, over a fake
+//! `ssh`, as in `tests/remote.rs`.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test starts threads as it likes"
+)]
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process};
+use rustix::termios::{LocalModes, tcgetattr};
+
+/// How long what should happen soon may take.
+const PATIENCE: Duration = Duration::from_secs(15);
+
+/// A fake `ssh`, which runs what it is given here. `FAKE_STUCK` names what
+/// hangs: `-G`, `-O`, `-N`, or `ask`, which has a quiet login refused, and
+/// the one that may ask turn the echo off, ask, and wait. Each that hangs
+/// writes its process ID to `stuck`.
+const SSH: &str = r#"#!/bin/sh
+what=session; quiet=
+for word in "$@"; do
+    case "$word" in
+        -G|-O|-N) what=$word ;;
+        BatchMode=yes) quiet=1 ;;
+        --) break ;;
+    esac
+done
+stick() { echo $$ >> "$FAKE_DIR/stuck"; exec sleep 1000; }
+if [ "$what" = "$FAKE_STUCK" ]; then stick; fi
+case "$what" in
+    -G) exit 0 ;;
+    -O) [ "$FAKE_STUCK" != -N ] && [ "$FAKE_STUCK" != ask ]; exit ;;
+    -N)
+        if [ -n "$quiet" ]; then echo "Permission denied" >&2; exit 255; fi
+        stty -echo < /dev/tty
+        printf 'login code: ' > /dev/tty
+        stick ;;
+esac
+while [ "$1" != -- ]; do
+    case "$1" in -W) w=$2; shift ;; esac
+    shift
+done
+shift 2
+if [ -n "$w" ]; then exec "$FAKE_FERRY" relay "$w"; fi
+exec sh -c "$1"
+"#;
+
+/// A fake `sudo`, which always needs a password. With `FAKE_STUCK=sudo`, it
+/// hangs once it read one, as it checks it.
+const SUDO: &str = r#"#!/bin/sh
+case " $* " in *' -n '*) echo "a password is required" >&2; exit 1 ;; esac
+IFS= read -r password || exit 1
+if [ "$FAKE_STUCK" = sudo ]; then echo $$ >> "$FAKE_DIR/stuck"; exec sleep 1000; fi
+echo "sudo: Authentication failed" >&2
+exit 1
+"#;
+
+/// A `ferry` in a terminal of its own.
+struct Ferry {
+    temp: tempfile::TempDir,
+    child: Child,
+    terminal: File,
+    shown: Arc<Mutex<Vec<u8>>>,
+    what: String,
+}
+
+/// Opens a pseudo-terminal: the end a terminal emulator has, and the one
+/// programs do.
+fn terminal() -> (File, File) {
+    // SAFETY: each is a system call on a descriptor just opened, whose
+    // result is checked; `ptsname` is called by one thread at a time.
+    unsafe {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap();
+        let ours = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(ours >= 0);
+        libc::fcntl(ours, libc::F_SETFD, libc::FD_CLOEXEC);
+        assert_eq!(libc::grantpt(ours), 0);
+        assert_eq!(libc::unlockpt(ours), 0);
+        let name = std::ffi::CStr::from_ptr(libc::ptsname(ours));
+        let theirs = libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        assert!(theirs >= 0);
+        (File::from_raw_fd(ours), File::from_raw_fd(theirs))
+    }
+}
+
+fn program(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+impl Ferry {
+    /// Starts a push to a host, `stuck` hanging on it, with `options`.
+    fn start(stuck: &str, options: &[&str]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        for directory in ["home", "source", "bin"] {
+            fs::create_dir(path.join(directory)).unwrap();
+        }
+        fs::write(path.join("source/file"), "content").unwrap();
+        program(&path.join("ssh"), SSH);
+        program(&path.join("bin/sudo"), SUDO);
+        let (terminal, theirs) = terminal();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ferry"));
+        command
+            .args(["copy", "--no-ui", "--remote-ferry"])
+            .arg(env!("CARGO_BIN_EXE_ferry"))
+            .args(options)
+            .arg(path.join("source/"))
+            .arg(format!("host:{}", path.join("destination").display()))
+            .env("FERRY_SSH", path.join("ssh"))
+            .env("FERRY_HOME", path.join("home"))
+            .env_remove("FERRY_SUDO_PASSWORD")
+            .env("FAKE_FERRY", env!("CARGO_BIN_EXE_ferry"))
+            .env("FAKE_STUCK", stuck)
+            .env("FAKE_DIR", path)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    path.join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .stdin(theirs.try_clone().unwrap())
+            .stdout(theirs.try_clone().unwrap())
+            .stderr(theirs.try_clone().unwrap());
+        // SAFETY: only system calls run between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (mut terminal, shown) = (terminal.try_clone().unwrap(), Arc::clone(&shown));
+            std::thread::spawn(move || {
+                // Kept open here, so that its settings are there to read
+                // once the last program ended.
+                let _theirs = theirs;
+                let mut part = [0; 4096];
+                while let Ok(read @ 1..) = terminal.read(&mut part) {
+                    shown.lock().unwrap().extend_from_slice(&part[..read]);
+                }
+            });
+        }
+        Self {
+            temp,
+            child,
+            terminal,
+            shown,
+            what: format!("{stuck} {options:?}"),
+        }
+    }
+
+    fn shown(&self) -> String {
+        String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned()
+    }
+
+    fn echoes(&self) -> bool {
+        tcgetattr(&self.terminal)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO)
+    }
+
+    /// What hangs, still running.
+    fn stuck(&self) -> Vec<Pid> {
+        fs::read_to_string(self.temp.path().join("stuck"))
+            .unwrap_or_default()
+            .lines()
+            .map(|pid| Pid::from_raw(pid.parse().unwrap()).unwrap())
+            .filter(|pid| rustix::process::test_kill_process(*pid).is_ok())
+            .collect()
+    }
+
+    #[track_caller]
+    fn until(&mut self, what: &str, limit: Duration, mut done: impl FnMut(&mut Self) -> bool) {
+        let started = Instant::now();
+        while !done(self) {
+            if started.elapsed() > limit {
+                let shown = self.shown();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                for pid in self.stuck() {
+                    let _ = kill_process(pid, Signal::KILL);
+                }
+                panic!("{}: {what}: not within {limit:?}:\n{shown}", self.what);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[track_caller]
+    fn until_shown(&mut self, text: &str) {
+        self.until(text, PATIENCE, |ferry| ferry.shown().contains(text));
+    }
+
+    #[track_caller]
+    fn ended(&mut self, limit: Duration) -> ExitStatus {
+        let mut ended = None;
+        self.until("it ends", limit, |ferry| {
+            ended = ferry.child.try_wait().unwrap();
+            ended.is_some()
+        });
+        ended.unwrap()
+    }
+
+    /// Types `text` in the terminal.
+    fn types(&mut self, text: &str) {
+        self.terminal.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// Stops it, by a Ctrl-C typed, or SIGTERM: it ends of that one, as it
+    /// says, nothing it started is left, and the terminal echoes.
+    #[track_caller]
+    fn stops(&mut self, by: By) {
+        match by {
+            By::CtrlC => self.types("\x03"),
+            By::Terminate => {
+                kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
+            }
+        }
+        let status = self.ended(Duration::from_secs(6));
+        let (what, shown) = (format!("{} {by:?}", self.what), self.shown());
+        assert_eq!(status.code(), Some(by.status()), "{what}:\n{shown}");
+        assert!(self.echoes(), "{what}: no echo:\n{shown}");
+        self.until("nothing is left", PATIENCE, |ferry| {
+            ferry.stuck().is_empty()
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum By {
+    CtrlC,
+    Terminate,
+}
+
+impl By {
+    fn status(self) -> i32 {
+        match self {
+            Self::CtrlC => 130,
+            Self::Terminate => 143,
+        }
+    }
+}
+
+const BOTH: [By; 2] = [By::CtrlC, By::Terminate];
+
+/// Runs `check` by each way to stop it, each in a thread of its own.
+fn each(check: impl Fn(By) + Sync) {
+    std::thread::scope(|scope| {
+        for by in BOTH {
+            let check = &check;
+            scope.spawn(move || check(by));
+        }
+    });
+}
+
+/// Ferry stops of the first while an `ssh` with no terminal to ask in does
+/// not end, and runs no other.
+#[track_caller]
+fn stops_while_stuck(stuck: &'static str) {
+    each(|by| {
+        let mut ferry = Ferry::start(stuck, &[]);
+        ferry.until("it hangs", PATIENCE, |ferry| !ferry.stuck().is_empty());
+        ferry.stops(by);
+        let ran = fs::read_to_string(ferry.temp.path().join("stuck")).unwrap();
+        assert_eq!(ran.lines().count(), 1, "{}", ferry.what);
+        assert!(!ferry.shown().contains("login code"), "{}", ferry.shown());
+    });
+}
+
+#[test]
+fn it_stops_while_the_ssh_configuration_is_read() {
+    stops_while_stuck("-G");
+}
+
+#[test]
+fn it_stops_while_a_master_is_asked_whether_it_is_up() {
+    stops_while_stuck("-O");
+}
+
+#[test]
+fn it_stops_while_it_logs_in_quietly() {
+    // Quiet or not, the first `ssh -N` hangs: none may follow.
+    stops_while_stuck("-N");
+}
+
+/// The `ssh` that asks is ended, which leaves the echo off here, as one
+/// killed would.
+#[test]
+fn it_stops_while_a_login_asks_in_the_terminal() {
+    each(|by| {
+        let mut ferry = Ferry::start("ask", &[]);
+        ferry.until_shown("login code: ");
+        ferry.until("it hangs", PATIENCE, |ferry| !ferry.stuck().is_empty());
+        assert!(!ferry.echoes());
+        ferry.stops(by);
+        assert_eq!(ferry.shown().matches("login code").count(), 1);
+    });
+}
+
+#[test]
+fn it_stops_while_sudos_password_is_asked_for() {
+    each(|by| {
+        let mut ferry = Ferry::start("", &["--remote-sudo"]);
+        ferry.until_shown("[sudo] password for host: ");
+        ferry.until("the echo is off", PATIENCE, |ferry| !ferry.echoes());
+        ferry.stops(by);
+        assert_eq!(ferry.shown().matches("[sudo]").count(), 1);
+    });
+}
+
+/// Asked for once more, as the first was wrong.
+#[test]
+fn it_stops_while_sudos_password_is_asked_for_again() {
+    each(|by| {
+        let mut ferry = Ferry::start("", &["--remote-sudo"]);
+        ferry.until_shown("[sudo] password for host: ");
+        ferry.until("the echo is off", PATIENCE, |ferry| !ferry.echoes());
+        ferry.types("wrong\n");
+        ferry.until("it asks again", PATIENCE, |ferry| {
+            ferry.shown().matches("[sudo]").count() == 2 && !ferry.echoes()
+        });
+        ferry.stops(by);
+        let shown = ferry.shown();
+        assert_eq!(shown.matches("[sudo]").count(), 2, "{shown}");
+        assert!(!shown.contains("wrong"), "{shown}");
+    });
+}
+
+/// Stopped while the password is checked, it asks for no other.
+#[test]
+fn it_stops_while_sudos_password_is_checked() {
+    each(|by| {
+        let mut ferry = Ferry::start("sudo", &["--remote-sudo"]);
+        ferry.until_shown("[sudo] password for host: ");
+        ferry.until("the echo is off", PATIENCE, |ferry| !ferry.echoes());
+        ferry.types("any\n");
+        ferry.until("it hangs", PATIENCE, |ferry| !ferry.stuck().is_empty());
+        ferry.stops(by);
+        assert_eq!(ferry.shown().matches("[sudo]").count(), 1);
+    });
+}

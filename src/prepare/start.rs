@@ -60,7 +60,11 @@ pub fn sudo(asked: bool, place: &mut Place) -> Result<()> {
         .monitor
         .as_ref()
         .context("the monitor is followed before sudo")?;
-    place.sudo = Some(Sudo::prepare(monitor, place.transport.place())?);
+    place.sudo = Some(Sudo::prepare(
+        monitor,
+        place.transport.place(),
+        place.transport.node().stopping(),
+    )?);
     Ok(())
 }
 
