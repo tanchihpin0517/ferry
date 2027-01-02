@@ -13,6 +13,10 @@
 //! round trip, not two. A directory is listed a read at a time, each read's
 //! names deleted before the next, so that what a directory holds, however
 //! many, is never held whole.
+//!
+//! What cannot be deleted stays, with each directory that holds it, as what
+//! is kept does, and the rest is deleted all the same, as rsync's is; but
+//! nothing more is once the transfer is to stop.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -22,6 +26,7 @@ use std::thread::Scope;
 
 use rustix::fs::FileType;
 
+use crate::errors::{self, Met};
 use crate::fsys::{self, Elsewhere, Excluded, Keep, Listed, Protected};
 use crate::profile::{self, State};
 
@@ -33,8 +38,10 @@ pub const DELETERS: usize = 16;
 /// [`fsys::remove_tree`] says, with up to `deleters` threads, the calling one
 /// included. With each name, whether it may be a directory: one that is not
 /// is unlinked at once, and gone into only if it is one after all. Returns
-/// what became of each name, in their order. Once `stopped` says so, nothing
-/// more is deleted, and what was not is an error. `removed` is told of each
+/// what became of each name, in their order: of one that stays, as
+/// something under it could not be deleted, an [`Undeleted`]. Once an error
+/// that stops the transfer is met, or `stopped` says so, nothing more is
+/// deleted, and what was not is an error. `removed` is told of each
 /// entry deleted, as it is, and which of the names given it is, if it is
 /// one, so that the deletions are counted, and said, as they go. `directory`
 /// is at `at`, from the server's root, for `keep`'s filter.
@@ -174,8 +181,8 @@ struct Node {
     /// Its subdirectories not done with yet, and one more while its names
     /// are read and deleted.
     pending: AtomicUsize,
-    /// It holds what stays, a directory on another filesystem or what the
-    /// rules leave out, and so stays.
+    /// It holds what stays, a directory on another filesystem, what the
+    /// rules leave out, or what could not be deleted, and so stays.
     pinned: AtomicBool,
     /// Where its names are read, a read at a time; held while a read's names
     /// are deleted, so that one deleter at a time deletes in it.
@@ -185,12 +192,42 @@ struct Node {
     read: AtomicBool,
 }
 
+/// Why one of the names given was not deleted: something under it could not
+/// be, `path`, the least by bytes, for `error`, and so many `more`. All
+/// else under it is deleted, but what the rules or another filesystem keep.
+#[derive(Debug)]
+struct Undeleted {
+    path: Vec<u8>,
+    error: io::Error,
+    more: u64,
+}
+
+impl std::fmt::Display for Undeleted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if !self.path.is_empty() {
+            let path = crate::printable::path(&self.path);
+            write!(formatter, "{path} in it could not be deleted: ")?;
+        }
+        write!(formatter, "{}", self.error)?;
+        match self.more {
+            0 => Ok(()),
+            more => write!(formatter, "; nor could {more} more in it be"),
+        }
+    }
+}
+
+impl std::error::Error for Undeleted {}
+
 /// What becomes of one of the names given.
 #[derive(Default)]
 struct Removal {
-    /// The first error under it: nothing more under it is deleted.
-    error: Mutex<Option<io::Error>>,
-    failed: AtomicBool,
+    /// The first error under it that stops the transfer, or that it
+    /// stopped: nothing more under it is deleted.
+    halt: Mutex<Option<io::Error>>,
+    halted: AtomicBool,
+    /// What under it could not be deleted, the least by path, and how many
+    /// more; the name itself is under it by no path.
+    undeleted: Mutex<Option<Undeleted>>,
     /// The first directory under it, by path, on another filesystem.
     elsewhere: Mutex<Option<Vec<u8>>>,
     /// The first entry under it, by path, that the rules leave out.
@@ -199,16 +236,34 @@ struct Removal {
 }
 
 impl Removal {
-    fn fail(&self, error: io::Error) {
-        let mut first = self.error.lock().expect("not poisoned");
-        if first.is_none() {
-            *first = Some(error);
+    /// What is at `path` under it could not be deleted: it stays, and the
+    /// rest is deleted all the same, unless the error stops the transfer.
+    fn fail(&self, path: &[u8], error: io::Error) {
+        if errors::io_means(&error, Met::Deleting).stops() {
+            return self.halt(error);
         }
-        self.failed.store(true, Ordering::Release);
+        let mut undeleted = self.undeleted.lock().expect("not poisoned");
+        let more = undeleted.as_ref().map_or(0, |kept| kept.more + 1);
+        match &mut *undeleted {
+            Some(kept) if kept.path.as_slice() <= path => kept.more = more,
+            other => {
+                *other = Some(Undeleted {
+                    path: path.to_vec(),
+                    error,
+                    more,
+                });
+            }
+        }
     }
 
-    fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+    /// Nothing more under it is deleted, for `error`.
+    fn halt(&self, error: io::Error) {
+        self.halt.lock().expect("not poisoned").get_or_insert(error);
+        self.halted.store(true, Ordering::Release);
+    }
+
+    fn halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
     }
 
     /// Keeps the least path by bytes, whatever the order the paths are met
@@ -226,12 +281,20 @@ impl Removal {
         *self.result.lock().expect("not poisoned") = Some(result);
     }
 
-    /// The result of a name whose removal is over: its first error, or, if
-    /// something under it stays on another filesystem, that, or, if
-    /// something under it is left out by the rules, that.
+    /// The result of a name whose removal is over: what halted it, or what
+    /// could not be deleted, or, if something under it stays on another
+    /// filesystem, that, or, if something under it is left out by the
+    /// rules, that.
     fn outcome(&self, pinned: bool) -> io::Result<()> {
-        if let Some(error) = self.error.lock().expect("not poisoned").take() {
+        if let Some(error) = self.halt.lock().expect("not poisoned").take() {
             return Err(error);
+        }
+        if let Some(undeleted) = self.undeleted.lock().expect("not poisoned").take() {
+            // The name itself, alone, as it is.
+            return Err(match undeleted.path.is_empty() && undeleted.more == 0 {
+                true => undeleted.error,
+                false => io::Error::new(undeleted.error.kind(), undeleted),
+            });
         }
         if pinned {
             let elsewhere = self.elsewhere.lock().expect("not poisoned").take();
@@ -374,9 +437,9 @@ impl<'a> Work<'a> {
     fn go_into<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, task: Name) {
         let removal = &self.removals[task.removal];
         if (self.stopped)() {
-            removal.fail(io::Error::other("the transfer stopped"));
+            removal.halt(io::Error::other("the transfer stopped"));
         }
-        if removal.failed() {
+        if removal.halted() {
             return self.done_with(scope, task, Ok(None));
         }
         let parent = task
@@ -413,14 +476,9 @@ impl<'a> Work<'a> {
             if let Some(mode) = let_in {
                 let _ = fsys::set_mode(directory, *mode);
             }
-            let deepest = self.deepest;
-            return self.done_with(
-                scope,
-                task,
-                Err(io::Error::other(format!(
-                    "it is more than {deepest} directories deep"
-                ))),
-            );
+            // Said of the name given, rather than by a path as long.
+            removal.fail(b"", too_deep(self.deepest));
+            return self.done_with(scope, task, Ok(Some(())));
         }
         match entered {
             Ok(Entered::Removed) => {
@@ -465,13 +523,14 @@ impl<'a> Work<'a> {
         let (mut buffer, mut listed) = (Vec::new(), Vec::new());
         loop {
             if (self.stopped)() {
-                removal.fail(io::Error::other("the transfer stopped"));
+                removal.halt(io::Error::other("the transfer stopped"));
             }
-            let more = !removal.failed()
+            let more = !removal.halted()
                 && listing
                     .next(node.directory.as_fd(), &mut buffer, &mut listed)
                     .unwrap_or_else(|error| {
-                        removal.fail(error);
+                        removal.fail(&node.path, error);
+                        node.pinned.store(true, Ordering::Release);
                         false
                     });
             if !more {
@@ -507,23 +566,21 @@ impl<'a> Work<'a> {
                 }
             }
             for entry in others {
-                if removal.failed() || (self.stopped)() {
+                if removal.halted() || (self.stopped)() {
                     break;
                 }
-                if !self.keep.filter.is_empty() {
-                    let under = crate::manifest::join(&node.path, &entry.name);
-                    if self.left_out(node.removal, &under, false) {
-                        removal.excluded(under);
-                        node.pinned.store(true, Ordering::Release);
-                        continue;
-                    }
+                let under = || crate::manifest::join(&node.path, &entry.name);
+                if !self.keep.filter.is_empty() && self.left_out(node.removal, &under(), false) {
+                    removal.excluded(under());
+                    node.pinned.store(true, Ordering::Release);
+                    continue;
                 }
                 match fsys::remove(&node.directory, &entry.name, false) {
                     Ok(()) => (self.removed)(None),
                     Err(error) if is_a_directory(&error) => queue(entry.name),
                     Err(error) => {
-                        removal.fail(error);
-                        break;
+                        removal.fail(&under(), error);
+                        node.pinned.store(true, Ordering::Release);
                     }
                 }
             }
@@ -540,10 +597,10 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Settles `task`, whose name was deleted, `Ok(None)`, found on another
-    /// filesystem, `Ok(Some(()))`, or not deleted, `Err`: for one of the names
-    /// given, that is its result; under a directory, it is one less to wait
-    /// for there.
+    /// Settles `task`, whose name was deleted, `Ok(None)`, kept, as said
+    /// already, `Ok(Some(()))`, or could not be deleted, `Err`: for one of the
+    /// names given, that is its result; under a directory, it is one less to
+    /// wait for there, and one not deleted keeps it.
     fn done_with<'scope>(
         &'scope self,
         scope: &'scope Scope<'scope, '_>,
@@ -551,14 +608,14 @@ impl<'a> Work<'a> {
         result: io::Result<Option<()>>,
     ) {
         let removal = &self.removals[task.removal];
-        let elsewhere = matches!(result, Ok(Some(())));
+        let stays = !matches!(result, Ok(None));
         if let Err(error) = result {
-            removal.fail(error);
+            removal.fail(&task.path, error);
         }
         match task.parent {
-            None => removal.settle(removal.outcome(elsewhere)),
+            None => removal.settle(removal.outcome(stays)),
             Some(parent) => {
-                if elsewhere {
+                if stays {
                     parent.pinned.store(true, Ordering::Release);
                 }
                 self.release(scope, parent);
@@ -567,7 +624,7 @@ impl<'a> Work<'a> {
     }
 
     /// Removes `node`, emptied, from its directory, unless it stays: when its
-    /// removal failed, or it holds another filesystem. Then its directory
+    /// removal is halted, or it holds what stays. Then its directory
     /// has one less to wait for, and so on up, a level at a time. One found
     /// not empty, as a filesystem may skip names while others are deleted,
     /// or with a name made since, is read again from its start, as long as
@@ -575,8 +632,7 @@ impl<'a> Work<'a> {
     fn finish<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, mut node: Arc<Node>) {
         loop {
             let removal = &self.removals[node.removal];
-            let pinned = node.pinned.load(Ordering::Acquire);
-            let mut stays = pinned || removal.failed();
+            let mut stays = node.pinned.load(Ordering::Acquire) || removal.halted();
             if !stays {
                 let parent = node.parent.lock().expect("not poisoned");
                 let directory = parent
@@ -601,10 +657,10 @@ impl<'a> Work<'a> {
                                 self.push(scope, Task::More(node));
                                 return;
                             }
-                            Err(error) => removal.fail(error),
+                            Err(error) => removal.fail(&node.path, error),
                         }
                     } else {
-                        removal.fail(error);
+                        removal.fail(&node.path, error);
                     }
                     stays = true;
                 }
@@ -617,11 +673,11 @@ impl<'a> Work<'a> {
             drop(node);
             match parent {
                 None => {
-                    removal.settle(removal.outcome(pinned));
+                    removal.settle(removal.outcome(stays));
                     return;
                 }
                 Some(parent) => {
-                    if pinned {
+                    if stays {
                         parent.pinned.store(true, Ordering::Release);
                     }
                     if parent.pending.fetch_sub(1, Ordering::AcqRel) != 1 {
@@ -632,6 +688,11 @@ impl<'a> Work<'a> {
             }
         }
     }
+}
+
+/// Why a tree deeper than `deepest` is not deleted.
+fn too_deep(deepest: usize) -> io::Error {
+    io::Error::other(format!("it is more than {deepest} directories deep"))
 }
 
 /// `name` in `parent` removed, if it is no directory, or opened to be
@@ -1159,6 +1220,75 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
         assert!(results[1..].iter().all(Result::is_ok), "{results:?}");
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    /// What cannot be deleted under a name stays, with what holds it alone,
+    /// and the rest is deleted. Here a file is taken away as the first beside
+    /// it is deleted, so that its own unlink finds nothing, which is an
+    /// error; by one deleter, as others would race it.
+    #[test]
+    fn what_cannot_be_deleted_stays_and_the_rest_is_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let extra = temp.path().join("extra");
+        tree(&extra, 20, 3, 2);
+        let wide = extra.join("wide");
+        std::fs::create_dir(&wide).unwrap();
+        for index in 0..50 {
+            std::fs::write(wide.join(format!("f{index}")), "x").unwrap();
+        }
+        let taken = std::sync::Once::new();
+        let take = |_: Option<usize>| {
+            if std::fs::read_dir(&wide).is_ok_and(|left| left.count() == 49) {
+                taken.call_once(|| {
+                    let victim = std::fs::read_dir(&wide).unwrap().next().unwrap();
+                    std::fs::remove_file(victim.unwrap().path()).unwrap();
+                });
+            }
+        };
+        let root = opened(temp.path());
+        let results = trees(
+            root.as_fd(),
+            b"",
+            &[(b"extra".to_vec(), true)],
+            &Keep::default(),
+            1,
+            &|| false,
+            &take,
+        );
+        let error = results[0].as_ref().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        let said = error.to_string();
+        assert!(said.starts_with("wide/f"), "{said}");
+        assert!(said.contains(" in it could not be deleted: "), "{said}");
+        let left: Vec<_> = std::fs::read_dir(&extra)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["wide"]);
+        assert_eq!(std::fs::read_dir(&wide).unwrap().count(), 0);
+    }
+
+    /// Of all that could not be deleted under a name, the least path is
+    /// said, whatever the order they are met in, and how many more; what
+    /// stops the transfer comes before them.
+    #[test]
+    fn what_could_not_be_deleted_is_said_once() {
+        let removal = Removal::default();
+        for path in ["m/b", "m/a", "z"] {
+            removal.fail(path.as_bytes(), io::ErrorKind::PermissionDenied.into());
+        }
+        assert!(!removal.halted());
+        let error = removal.outcome(true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "m/a in it could not be deleted: permission denied; nor could 2 more in it be"
+        );
+
+        removal.fail(b"a", io::ErrorKind::PermissionDenied.into());
+        removal.fail(b"b", io::Error::other(Protected));
+        assert!(removal.halted());
+        assert!(fsys::is_protected(&removal.outcome(true).unwrap_err()));
     }
 
     /// However many threads delete, a protected directory stops its removal
