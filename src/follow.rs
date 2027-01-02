@@ -234,6 +234,7 @@ fn listen(mut reader: ControlReader, name: &str, whose: Whose, heard: &Heard) {
         peer,
         ..
     } = *heard;
+    crate::inject::stall_if("follow");
     loop {
         let packet = match protocol::receive(&mut reader) {
             Ok(Some(packet)) => packet,
@@ -263,6 +264,9 @@ fn listen(mut reader: ControlReader, name: &str, whose: Whose, heard: &Heard) {
                     traffic.carried(&carried);
                 }
             }
+            Ok(Report::Joined) => worker.joined(),
+            Ok(Report::Started) => worker.started(),
+            Ok(Report::Lacking) => worker.lacks(),
             Ok(Report::Done) => worker.done(),
             Ok(report) => {
                 if matches!(report, Report::Counts(_) | Report::Listed(_)) {

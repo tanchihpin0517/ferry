@@ -15,6 +15,126 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 
 ## [Unreleased]
 
+## [0.25.0] - 2027-01-02
+
+### Changed
+
+- **A dry run fails, and warns, as the run would.** Where a directory with
+  anything in it is in the way of a file, `copy -n` says the file cannot be
+  copied and exits with 23; where the rules, or `-x`, keep something in a
+  directory `sync` would delete, or replace, `sync -n` says so, and lists
+  what in it would be deleted, rather than the directory, which stays.
+  Before, each was listed as if it would go well, with an exit status of 0,
+  and the run then failed, or kept it.
+- **`Compression yes` in `~/.ssh/config` no longer slows Ferry down.** Ferry
+  compresses what it sends itself, and has `ssh` not do it again on one
+  core: 256 MiB at 1 Gbit/s took 7.5 s with it, and takes 2.4 s. A
+  ControlMaster of yours that is up already keeps what it has.
+- **Ferry's own SSH connection prefers `aes128-gcm@openssh.com`,** about
+  twice as fast as OpenSSH's first choice: on a simulated link with no
+  limit, 1 GiB went at 963 MB/s, where it went at 490. The other ciphers
+  stay, for a host without it. It is left alone where `Ciphers` is set, by
+  you or the system, on a ControlMaster of yours, and where this machine's
+  processor has no AES instructions. Should a host's have none, it may be
+  slower there: `Ciphers -aes128-gcm@openssh.com` in `~/.ssh/config` turns
+  it off.
+- **A transfer starts about five round trips sooner:** a push of one file
+  over a round trip of 200 ms took 20 of them, and takes 15. The round trip
+  is timed while the servers start, and once, not again in each round of a
+  `--watch`, which is three round trips sooner; and a host alone in its
+  transfer, with this build there, becomes Ferry's monitor without waiting
+  for the client.
+- **A fast network with a round trip of more than about 2 ms is used
+  better:** a transfer has a stream for each 2 ms of it, up to eight as
+  before, where it had one for each 15 ms. Over a simulated 10 Gbit/s, 1 GiB
+  went at 481 MB/s rather than 363 at 5 ms, and 185 rather than 137 at
+  14 ms; with TCP buffers of up to 64 MiB, which the system sets, at 896
+  rather than 362, and 732 rather than 137. On a slow connection, a shell
+  that shares it, and Ctrl-C, wait a little longer: at 2 Mbit/s and 20 ms,
+  Ctrl-C took 9 s, where it took 7.
+
+### Fixed
+
+- **A transfer whose channel to a host does not open fails, and says which
+  channel, where it waited for ever.** One refused fails the transfer at
+  once, and one that neither opens nor fails, after 30 seconds; one Ctrl-C
+  stops it meanwhile, which did nothing before. A round of `--watch` that
+  meets one ends the watch, as any failure does; so with `--remote-join`,
+  where Ferry was removed from the host as the watch ran.
+- **The first Ctrl-C, `SIGTERM` or `SIGHUP` stops Ferry while it logs in,
+  and while it asks for `sudo`'s password,** and nothing is asked again.
+  Before, one did nothing while an `ssh` Ferry ran there did not end, an
+  `ssh` that a Ctrl-C ended was followed by one that asked for a password,
+  and `sudo`'s prompt stayed until it was answered. The terminal's echo,
+  which either prompt turns off, is put back.
+- **A ControlMaster that hangs is given up on after 30 seconds,** and the
+  transfer fails, saying so: Ferry waited for ever for the `ssh -O check`
+  that asks it whether it is up.
+- **`--watch` with a host holds no more round after round.** Each round left
+  one file descriptor open, and one of many rounds would have run out of
+  them.
+- **Security: on a host, Ferry no longer writes through what another user
+  put in its way in `/tmp`.** While it prepares there, its session kept two
+  files under `/tmp` whose names could be foreseen,
+  `/tmp/ferry-session.PID` and the same with `.watch`, and wrote through a
+  link already there: another user of the host could have had a file of
+  yours overwritten. They are now in a directory only you may open, which
+  the session makes, makes sure is yours, and removes as it ends.
+- **`sync` no longer deletes what it cannot tell is to be kept.** Where
+  looking at a directory of DESTINATION failed, as a network filesystem may
+  for a moment, one that a rule such as `--exclude=private/` keeps was
+  deleted with all it held, and so was what a mount point held, with `-x`,
+  the exit status 0 and nothing said. So could be what DESTINATION has of a
+  file SOURCE could not read, where the filesystem ignores case and the two
+  names differ in it. What cannot be looked at now stays, with the
+  directories that hold it, is reported, and the transfer exits with 23;
+  `-x` stops the transfer where the filesystem to stay on cannot be told,
+  rather than go on without it.
+- **A transfer ends however many files of SOURCE cannot be opened, or
+  vanish before they are read.** Past 100,000 of them, it waited for ever:
+  each was still counted among the files asked for and not come, and the
+  Destination takes no more of the list while that many are.
+- **Interrupted, Ferry gives back the permissions it changed.** A directory
+  of DESTINATION its owner may not write in is made writable while it is
+  worked in, or deleted; on Ctrl-C, `SIGTERM` or `SIGHUP` it was left so,
+  or, given its permissions back too early, with temporary files in it.
+  The temporary files are now removed first, and the permissions then given
+  back.
+- **`sync` deletes the rest of an extra directory when something in it
+  cannot be deleted,** as rsync does, where it stopped at the first such
+  entry and left what it had not come to. The error still fails the
+  transfer, with 23, and now names what could not be deleted, and how many
+  more could not, on one line for each extra directory.
+- **`--remote-join` works on a path with a round trip of about 105 ms or
+  more, and on a host that lets through few sessions.** It opened up to
+  eight streams, each a session on the host, 11 with the rest, where `sshd`
+  lets one connection have 10 unless told otherwise, and waited for ever
+  for those refused. It now opens at most four, and two between two hosts.
+  To or from this machine, where `sshd` lets through fewer, as its
+  `MaxSessions` says, the transfer goes on with those, and says how many;
+  with none, or between two hosts with any refused, it fails at once, and
+  says why.
+- **Ferry logs in once to each host, and nothing it runs there logs in by
+  itself any more.** Where the SSH connection refused it a session, or was
+  gone, `ssh` connected again, with a key, maybe to another machine behind
+  the same name, or asked for a password in the middle of the transfer. And
+  with `ControlMaster yes` in `~/.ssh/config`, every `ssh` Ferry ran did
+  so: five logins for a copy, now one.
+- **A `--watch` to a host that runs for more than an hour no longer loses
+  its Ferry there.** Another version installed on the host meanwhile, which
+  removes old ones not used in the last hour, could remove the one the
+  watch runs, and its next round failed.
+- **Ferry installs on a host that has `wget`, no `curl`, and a firewall
+  that drops its connections out.** The host's download went on until its
+  session was given up on, and the install failed, each time. It is now
+  given up on once nothing came for 20 seconds, and Ferry is uploaded. And
+  a download ends, and leaves nothing behind, when you stop Ferry.
+- **A host whose `sh` is an older `bash`, as on macOS and RHEL 8, no longer
+  shows `Terminated` and lines of Ferry's script** each time Ferry starts
+  there.
+- **Copying a single file that SOURCE never sends names the file** in the
+  error, by its path at DESTINATION, where it said `cannot copy .`.
+
 ## [0.24.0] - 2026-11-20
 
 ### Changed

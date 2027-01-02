@@ -107,6 +107,21 @@ pub struct Held {
     told: Mutex<Option<std::time::Instant>>,
 }
 
+#[cfg(test)]
+impl Held {
+    /// A host no one logged in to, for a test.
+    fn detached(host: &str, configured: ssh::Configured) -> Result<Self> {
+        Ok(Self {
+            ssh: Ssh::new(host, configured, &Scope::new()?)?,
+            holder: None,
+            host: Node::detached()?,
+            link: Node::detached()?,
+            heard: Arc::new(Mutex::new(None)),
+            told: Mutex::new(None),
+        })
+    }
+}
+
 /// How often, at most, the client's monitor is told that word came from a
 /// host: it judges silences of seconds, and what comes of a dry run's
 /// listing is a packet for every path, each an event for it, where the
@@ -147,6 +162,20 @@ impl Holder {
         self.child.kill();
         self.child.wait();
     }
+
+    /// Ends one that may be asking for a password in the terminal: told to
+    /// end, `ssh` first puts back the terminal's echo, which it turned off.
+    /// One that does not within [`STOP_WAIT`] is killed.
+    fn stop(self) {
+        self.child.signal(child::Signal::Term);
+        if self
+            .child
+            .wait_until(std::time::Instant::now() + STOP_WAIT)
+            .is_none()
+        {
+            self.end();
+        }
+    }
 }
 
 impl Transport {
@@ -161,8 +190,9 @@ impl Transport {
         };
         let node = under.open(New::Host, host)?;
         let link = node.open(New::Plain, &format!("the link to {host}"))?;
-        let ssh = Ssh::new(host, ssh::configured(host))?;
-        let holder = log_in(&ssh)?;
+        let configured = ssh::configured(host, node.scope())?;
+        let ssh = Ssh::new(host, configured, node.scope())?;
+        let holder = log_in(&ssh, node.scope())?;
         Ok(Self::Ssh(Held {
             ssh,
             holder,
@@ -253,7 +283,7 @@ impl Transport {
         let (lifeline, stderr) = lifeline::pair().context("start the server")?;
         let mut command = self.command(script);
         command.process_group(0);
-        let mut wire = carried(command, stderr, worker, Role::Worker, "its process")?;
+        let (mut wire, _) = carried(command, stderr, worker, Role::Worker, "its process")?;
         let child = wire.take_carrier().expect("a process");
         // What its stream carried, it tells the client on its control
         // connection too, which counts that.
@@ -278,7 +308,7 @@ impl Transport {
     /// Liveness from now on.
     pub fn first_session(&self, script: &str, tag: &str) -> Result<FirstSession> {
         let name = format!("the session on {}", self.place());
-        let wire = carried(
+        let (wire, _) = carried(
             self.command(script),
             Stdio::inherit(),
             self.link(),
@@ -298,15 +328,19 @@ impl Transport {
     /// Done once the far end has written the start mark: what listens
     /// answers one that came straight, or gave the secret, with it, and a
     /// joining process writes it as it starts, after what the shell printed.
-    /// One SSH would not forward fails with [`NotForwarded`]. What carries
-    /// it is a scope of `under`'s, `name`d.
+    /// One SSH would not forward fails with [`NotForwarded`]; one on which
+    /// the mark does not come within the silence fails too, and is ended, as
+    /// where `ssh` waits for a password. What carries it is a scope of
+    /// `under`'s, `name`d, and is ended with it, until the mark comes.
     fn connect(&self, reach: &Reach, under: &Node, name: &str) -> Result<Wire> {
-        let mut wire = match reach {
+        let (mut wire, carrier) = match reach {
             Reach::Socket(socket) => self.straight(socket, under, name)?,
             Reach::Port { number, secret } => self.to_port(*number, secret, under, name)?,
             Reach::Join(join) => self.joining(join, under, name)?,
         };
         let join = matches!(reach, Reach::Join(_));
+        let silence = crate::monitor::Timing::wanted().silence;
+        wire.within(Some(silence));
         let skipped = match start::skip(&mut wire) {
             Ok(skipped) => skipped,
             // Closed by the far end before what was written to it was read:
@@ -315,6 +349,14 @@ impl Transport {
                 before: Vec::new(),
                 found: false,
             },
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                wire.end();
+                bail!(
+                    "{}: a channel did not open within {} s",
+                    self.place(),
+                    silence.as_secs()
+                );
+            }
             Err(error) => {
                 wire.end();
                 return Err(error)
@@ -326,10 +368,24 @@ impl Transport {
         }
         if !skipped.found {
             wire.end();
-            match (self, join) {
-                (Self::Ssh(_), false) => return Err(NotForwarded.into()),
-                _ => bail!("{}: a channel ended before it started", self.place()),
+            match (self, reach) {
+                (Self::Ssh(_), Reach::Socket(_) | Reach::Port { .. }) => {
+                    return Err(NotForwarded.into());
+                }
+                // Each is a session then.
+                (_, Reach::Join(_)) => bail!(
+                    "{}: a channel ended before it started, as where {NO_MORE_SESSIONS}, \
+                     or the Ferry it runs there is gone",
+                    self.place()
+                ),
+                (Self::Local(_), _) => {
+                    bail!("{}: a channel ended before it started", self.place())
+                }
             }
+        }
+        wire.within(None);
+        if let Some(carrier) = carrier {
+            carrier.through();
         }
         Ok(wire)
     }
@@ -376,58 +432,59 @@ impl Transport {
     }
 
     /// A wire over the SSH connection, or on this machine, that reaches the
-    /// server's socket straight, its first byte written.
-    fn straight(&self, socket: &str, under: &Node, name: &str) -> Result<Wire> {
-        let mut wire = match self {
+    /// server's socket straight, its first byte written; and what carries
+    /// it, if a process does.
+    fn straight(&self, socket: &str, under: &Node, name: &str) -> Result<(Wire, Option<Node>)> {
+        let (mut wire, carrier) = match self {
             Self::Local(_) => {
                 let stream =
                     UnixStream::connect(socket).with_context(|| format!("connect to {socket}"))?;
-                Wire::socket(stream, &under.scope().child()?)?
+                (Wire::socket(stream, &under.scope().child()?)?, None)
             }
-            Self::Ssh(held) => carried(
-                held.ssh.forward(socket),
-                Stdio::inherit(),
-                under,
-                Role::Carrier,
-                name,
-            )?,
+            Self::Ssh(held) => channel(held.ssh.forward(socket), under, name)?,
         };
         // A wire that did not get through may close before this is written;
         // that is found, and said, as its start mark is waited for.
         let _ = wire.write_all(&[STRAIGHT]);
-        Ok(wire)
+        Ok((wire, carrier))
     }
 
     /// A wire over the SSH connection, or on this machine, that reaches a
-    /// port on loopback, the secret it wants written.
-    fn to_port(&self, number: u16, secret: &str, under: &Node, name: &str) -> Result<Wire> {
-        let mut wire = match self {
+    /// port on loopback, the secret it wants written; and what carries it,
+    /// if a process does.
+    fn to_port(
+        &self,
+        number: u16,
+        secret: &str,
+        under: &Node,
+        name: &str,
+    ) -> Result<(Wire, Option<Node>)> {
+        let (mut wire, carrier) = match self {
             Self::Local(_) => {
                 let stream = TcpStream::connect(("127.0.0.1", number))
                     .with_context(|| format!("connect to port {number}"))?;
-                Wire::tcp(stream, &under.scope().child()?)?
+                (Wire::tcp(stream, &under.scope().child()?)?, None)
             }
-            Self::Ssh(held) => carried(
+            Self::Ssh(held) => channel(
                 held.ssh.forward(&format!("127.0.0.1:{number}")),
-                Stdio::inherit(),
                 under,
-                Role::Carrier,
                 name,
             )?,
         };
         // As with one straight to a socket: one that did not get through is
         // found as its start mark is waited for.
         let _ = wire.write_all(secret.as_bytes());
-        Ok(wire)
+        Ok((wire, carrier))
     }
 
-    /// A wire over the SSH connection, or on this machine, that runs `join`.
-    fn joining(&self, join: &str, under: &Node, name: &str) -> Result<Wire> {
+    /// A wire over the SSH connection, or on this machine, that runs `join`,
+    /// and what carries it.
+    fn joining(&self, join: &str, under: &Node, name: &str) -> Result<(Wire, Option<Node>)> {
         let command = match self {
             Self::Local(_) => self.command(join),
             Self::Ssh(held) => held.ssh.script(join),
         };
-        carried(command, Stdio::inherit(), under, Role::Carrier, name)
+        channel(command, under, name)
     }
 }
 
@@ -466,6 +523,10 @@ pub enum Half {
     There { command: Command, opens: Opens },
 }
 
+/// Why `sshd` may refuse a session, as messages say it after "as where".
+pub const NO_MORE_SESSIONS: &str =
+    "sshd's MaxSessions lets the SSH connection have no more sessions";
+
 /// What a stream's channel to a host's server carries first, to reach it.
 pub enum Opens {
     /// The byte that says it came straight to its socket.
@@ -476,10 +537,24 @@ pub enum Opens {
     Joining,
 }
 
+impl Opens {
+    /// Whether a joining process reaches it, in a session of its own.
+    pub fn joins(&self) -> bool {
+        matches!(self, Self::Joining)
+    }
+}
+
+/// Starts `command`, a channel to what listens at the far end, as
+/// [`carried`]: it is not through until it is told so.
+fn channel(command: Command, under: &Node, name: &str) -> Result<(Wire, Option<Node>)> {
+    let (wire, carrier) = carried(command, Stdio::inherit(), under, Role::Channel, name)?;
+    Ok((wire, Some(carrier)))
+}
+
 /// Starts `command`, whose input and output are the wire to a program at
-/// the far end, the process carrying it: what it reads and writes is a
-/// scope of the client's monitor under `under`, in the role it has,
-/// `name`d, so that its waits end as that does: a server whose SSH
+/// the far end, the process carrying it, which is given as well, as the
+/// client's monitor has it: what it reads and writes is a scope of the
+/// client's monitor under `under`, in the role it has, `name`d, so that its waits end as that does: a server whose SSH
 /// connection is gone is let go of without waiting for its pipe to end, as
 /// a ControlMaster that stopped answering still holds the pipe's other end,
 /// which `ssh` handed it.
@@ -489,7 +564,7 @@ fn carried(
     under: &Node,
     role: Role,
     name: &str,
-) -> Result<Wire> {
+) -> Result<(Wire, Node)> {
     let child = Child::spawn(
         command
             .stdin(Stdio::piped())
@@ -498,31 +573,38 @@ fn carried(
         Some(under.told()),
     )
     .with_context(|| format!("start {:?}", command.get_program()))?;
-    let scope = under.process(&child, role, name)?.scope().clone();
-    Ok(Wire::carried(child, &scope)?)
+    let carrier = under.process(&child, role, name)?;
+    Ok((Wire::carried(child, carrier.scope())?, carrier))
 }
 
 /// Opens the SSH connection: quietly first, which needs nothing typed with a
 /// key or a master still up, then asking in the terminal. Without a terminal
 /// to ask in, it fails, saying why, as `ssh` said it: a login it needs only
-/// where `ssh` was refused one. Returns the `ssh -N` that holds it open, if
-/// one does.
-fn log_in(ssh: &Ssh) -> Result<Option<Holder>> {
+/// where `ssh` was refused one. Once `scope` ends, as a Ctrl-C ends a
+/// host's that is logging in, it ends, and asks for nothing. Returns the
+/// `ssh -N` that holds it open, if one does.
+fn log_in(ssh: &Ssh, scope: &Scope) -> Result<Option<Holder>> {
     let which = "the SSH connection";
-    let up = || master_up(ssh);
+    let wait = crate::inject::master_wait().unwrap_or(MASTER_WAIT);
+    let up = || master_up(ssh.check(), scope, wait);
     let quietly = {
         let _shown = crate::status::show(format!("connecting to {}", ssh.host()));
-        hold(up, ssh.hold_quietly(), true)
+        hold(up, ssh.hold_quietly(), true, scope, wait)
     };
     let error = match quietly {
         Ok(holder) => return Ok(holder),
         Err(error) => error,
     };
-    // Asking would run it no better.
-    if error.is::<CannotRun>() {
+    // A Ctrl-C in the terminal goes to `ssh` too, which may have ended of it
+    // before the monitor ends the scope.
+    if !scope.sleep(LOOK) {
+        scope.check()?;
+    }
+    // Asking would run it no better, nor have a master answer.
+    if error.is::<CannotRun>() || error.is::<NoAnswer>() {
         return Err(error.context(format!("{}: {which}", ssh.host())));
     }
-    if std::fs::File::open("/dev/tty").is_err() {
+    let Ok(terminal) = std::fs::File::open("/dev/tty") else {
         if refused_a_login(&error) {
             bail!(
                 "{}: {which} needs a login, and there is no terminal to type it in: {error:#}",
@@ -530,8 +612,16 @@ fn log_in(ssh: &Ssh) -> Result<Option<Holder>> {
             );
         }
         bail!("{}: {which} failed: {error:#}", ssh.host());
+    };
+    let settings = crate::terminal::settings(&terminal);
+    let asked = hold(up, ssh.hold(), false, scope, wait);
+    // One killed as it asked leaves the terminal's echo off.
+    if asked.is_err()
+        && let Some(settings) = settings
+    {
+        crate::terminal::put_back(&terminal, &settings);
     }
-    hold(up, ssh.hold(), false).with_context(|| {
+    asked.with_context(|| {
         format!(
             "{}: {which}, which also failed without asking: {error:#}",
             ssh.host()
@@ -551,6 +641,23 @@ impl std::fmt::Display for CannotRun {
 
 impl std::error::Error for CannotRun {}
 
+/// A ControlMaster is there, but does not say whether it is up: a login
+/// would wait for it as well.
+#[derive(Debug)]
+struct NoAnswer(Duration);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            formatter,
+            "its ControlMaster did not answer `ssh -O check` for {} s",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 /// Whether `ssh`, as `hold` says it failed, was refused a login: a key it
 /// did not have, or a password or code it could not ask for. Its exit status
 /// says nothing of it, 255 for a host it could not reach as well.
@@ -566,19 +673,56 @@ fn refused_a_login(error: &anyhow::Error) -> bool {
     .any(|sign| said.contains(sign))
 }
 
-/// How long a quiet login may hold a connection with no master to share
-/// answering: `ssh` logged in, but something, such as a `FERRY_SSH` that
-/// ignores `ControlPath`, keeps it from being shared.
+/// How long a ControlMaster may take to answer: one asked whether it is up,
+/// and that of a quiet login, which may hold a connection with no master to
+/// share answering: `ssh` logged in, but something, such as a `FERRY_SSH`
+/// that ignores `ControlPath`, keeps it from being shared.
 const MASTER_WAIT: Duration = Duration::from_secs(30);
 
-/// Whether the ControlMaster that `ssh` would share answers.
-fn master_up(ssh: &Ssh) -> bool {
-    ssh.check()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+/// How often a login is looked at, until its master is up.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// How long the scope may take to end after an `ssh` that a signal ended,
+/// where a Ctrl-C ended both: the monitor is told of it first.
+const SIGNAL_WAIT: Duration = Duration::from_secs(2);
+
+/// A signal ended an `ssh`, as `status` says, if one did: a Ctrl-C in the
+/// terminal, which goes to it too, may have ended it before the monitor ends
+/// `scope`, which is waited for a while, so that it is not taken for an
+/// `ssh` that failed, and another run.
+fn stopped_with(status: std::process::ExitStatus, scope: &Scope) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    if status.signal().is_some() && !scope.sleep(SIGNAL_WAIT) {
+        scope.check()?;
+    }
+    Ok(())
+}
+
+/// How long an `ssh` told to end may take, before it is killed.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the ControlMaster that `ssh` would share answers, as `check`, its
+/// `ssh -O check`, says: [`NoAnswer`], if that does not end within `wait`,
+/// as where the master hangs; the end of `scope`, should that come first.
+fn master_up(mut check: Command, scope: &Scope, wait: Duration) -> Result<bool> {
+    let Ok(check) = Child::spawn(
+        check
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        None,
+    ) else {
+        return Ok(false);
+    };
+    let ended = check.wait_in(scope, Some(std::time::Instant::now() + wait));
+    if let Ok(Some(status)) = ended {
+        stopped_with(status, scope)?;
+        return Ok(status.success());
+    }
+    check.kill();
+    check.wait();
+    ended?;
+    Err(NoAnswer(wait).into())
 }
 
 /// Starts `holder`, an `ssh -N`, and waits until the ControlMaster is up, as
@@ -589,10 +733,17 @@ fn master_up(ssh: &Ssh) -> bool {
 /// needs none: given one, `ssh -N` asks it for a session, which starts a
 /// login shell on the host. A `quiet` one says nothing in the terminal:
 /// what `ssh` says goes to a file, read back for why it failed. It gives up
-/// on a master that never comes, after [`MASTER_WAIT`]; one that may ask in
-/// the terminal waits as long as the one typing takes.
-fn hold(up: impl Fn() -> bool, mut holder: Command, quiet: bool) -> Result<Option<Holder>> {
-    if up() {
+/// on a master that never comes, after `wait`; one that may ask in the
+/// terminal waits as long as the one typing takes. Either is ended once
+/// `scope` ends, or `up` fails.
+fn hold(
+    up: impl Fn() -> Result<bool>,
+    mut holder: Command,
+    quiet: bool,
+    scope: &Scope,
+    wait: Duration,
+) -> Result<Option<Holder>> {
+    if up()? {
         return Ok(None);
     }
     // A file, not a pipe: a master that `ssh` leaves in the background keeps
@@ -615,13 +766,16 @@ fn hold(up: impl Fn() -> bool, mut holder: Command, quiet: bool) -> Result<Optio
         child,
     };
     let started = std::time::Instant::now();
-    let wait = crate::inject::master_wait().unwrap_or(MASTER_WAIT);
-    loop {
-        let master = up();
+    let failed = loop {
+        let master = match up() {
+            Ok(master) => master,
+            Err(error) => break error,
+        };
         if let Some(status) = holder.child.try_wait() {
             // Ended, it is no longer one to end on exit.
             drop(holder);
-            if master || up() {
+            stopped_with(status, scope)?;
+            if master || up()? {
                 // It left the master running in the background.
                 return Ok(None);
             }
@@ -635,14 +789,19 @@ fn hold(up: impl Fn() -> bool, mut holder: Command, quiet: bool) -> Result<Optio
             return Ok(Some(holder));
         }
         if quiet && started.elapsed() > wait {
-            holder.end();
-            bail!(
+            break anyhow::anyhow!(
                 "ssh logged in, but no ControlMaster answered for {} s to share the connection",
                 wait.as_secs()
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        if !scope.sleep(LOOK)
+            && let Err(ended) = scope.check()
+        {
+            break ended.into();
+        }
+    };
+    holder.stop();
+    Err(failed)
 }
 
 /// A file for what a quiet `ssh` says, open, and already removed, private to
@@ -1015,7 +1174,19 @@ impl Program {
     fn wait(&mut self) -> Result<ExitStatus> {
         match self {
             Self::Child(child) => Ok(child.wait()),
-            Self::Launched { carrier, launched } => launched.wait(carrier),
+            Self::Launched { carrier, launched } => launched.wait(carrier, None),
+        }
+    }
+
+    /// As [`Program::wait`], of one whose connection ended: a monitor that
+    /// does not say how it ended within the silence never will, as where the
+    /// connection ended before the monitor was asked to start it.
+    fn ended_soon(&mut self) -> Result<ExitStatus> {
+        match self {
+            Self::Child(child) => Ok(child.wait()),
+            Self::Launched { carrier, launched } => {
+                launched.wait(carrier, Some(crate::monitor::Timing::wanted().silence))
+            }
         }
     }
 }
@@ -1110,7 +1281,7 @@ impl ControlConnection {
         let skipped = |before: &[u8]| say_skipped(place, before);
         let welcome = match handshake::client_handshake(wire, hello.clone(), skipped) {
             Err(error) if error.is::<handshake::Closed>() => {
-                return match self.program.wait() {
+                return match self.program.ended_soon() {
                     Ok(status) => bail!("the server did not start ({status})"),
                     Err(error) => Err(error.context("the server did not start")),
                 };
@@ -1170,6 +1341,17 @@ impl ControlConnection {
             drop(pipes);
         }
         exited(self.program.wait()?)
+    }
+
+    /// What asks the server whether its streams came, from any thread, while
+    /// the connection is there, which it does not hold open.
+    pub fn asker(&self) -> impl Fn() + Send + Sync + 'static {
+        let writer = Arc::downgrade(&self.writer);
+        move || {
+            if let Some(writer) = writer.upgrade() {
+                let _ = ControlSender(writer).send(&protocol::Control::Streams);
+            }
+        }
     }
 
     /// What closes what the client writes on the connection, with its end,
@@ -1592,13 +1774,45 @@ mod tests {
         );
     }
 
+    /// A Ctrl-C in the terminal may end an `ssh` before the monitor ends the
+    /// scope: that is no master not up, nor a login refused, and runs no
+    /// other. A signal of its own, the scope going on, is.
+    #[test]
+    fn an_ssh_a_ctrl_c_ended_says_nothing_of_the_master() {
+        let ended = || {
+            let mut command = Command::new("sh");
+            // No SIGINT, which a test run in the background may ignore.
+            command.args(["-c", "kill -KILL $$"]);
+            command
+        };
+        let stopping = || {
+            let scope = Scope::new().unwrap();
+            let ending = scope.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                ending.end("stopped, as asked");
+            });
+            scope
+        };
+        let error = master_up(ended(), &stopping(), MASTER_WAIT).unwrap_err();
+        assert!(error.to_string().contains("as asked"), "{error:#}");
+        let Err(error) = hold(|| Ok(false), ended(), true, &stopping(), MASTER_WAIT) else {
+            panic!("no master is up");
+        };
+        assert!(error.to_string().contains("as asked"), "{error:#}");
+        let scope = Scope::new().unwrap();
+        assert!(!master_up(ended(), &scope, MASTER_WAIT).unwrap());
+    }
+
     #[test]
     fn a_master_already_up_starts_no_holder() {
         let temp = tempfile::tempdir().unwrap();
         let ran = temp.path().join("ran");
         let mut holder = Command::new("sh");
         holder.arg("-c").arg(format!("touch '{}'", ran.display()));
-        assert!(hold(|| true, holder, true).unwrap().is_none());
+        let scope = Scope::new().unwrap();
+        let held = hold(|| Ok(true), holder, true, &scope, MASTER_WAIT);
+        assert!(held.unwrap().is_none());
         assert!(!ran.exists());
     }
 
@@ -1614,8 +1828,11 @@ mod tests {
                 holder.arg("30");
                 // Not up before it starts; up once it has.
                 let asked = std::sync::atomic::AtomicU32::new(0);
-                let up = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
-                let holder = hold(up, holder, true).unwrap().expect("held");
+                let up = || Ok(asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0);
+                let scope = Scope::new().unwrap();
+                let holder = hold(up, holder, true, &scope, MASTER_WAIT)
+                    .unwrap()
+                    .expect("held");
                 let id = holder.child.id();
                 assert!(interrupt::ends_on_exit(id));
                 holder.end();
@@ -1652,13 +1869,15 @@ mod tests {
                 // gone as the master answers, whichever look finds it so.
                 let asked = std::sync::atomic::AtomicU32::new(0);
                 let up = || match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                    0 | 1 => false,
+                    0 | 1 => Ok(false),
                     _ => {
                         ended(id());
-                        true
+                        Ok(true)
                     }
                 };
-                assert!(hold(up, holder, true).unwrap().is_none());
+                let scope = Scope::new().unwrap();
+                let held = hold(up, holder, true, &scope, MASTER_WAIT);
+                assert!(held.unwrap().is_none());
                 assert!(!interrupt::ends_on_exit(id()));
             },
         );

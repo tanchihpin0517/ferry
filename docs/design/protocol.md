@@ -171,10 +171,23 @@ See [Connections](architecture.md#connections) for its options.
     then `done`. The client compares the build here, and refuses another.
 - **Client to host: a command a line.** The script reads a line and runs
   it: the install's script, and last
-  `ferry_become <ferry> monitor --tag <tag>`. With nothing else to send,
+  `ferry_become <ferry> monitor --tag <tag>`. Where it is the only host of
+  the transfer, and has this build, or `--remote-ferry` names its program,
+  the script does that last by itself, right after the probe, which saves a
+  round trip: the client asks nothing and waits for nothing between the
+  two, so it follows the monitor well within its 30 seconds. Of two hosts,
+  one may wait for an install on the other. With nothing else to send,
   the client sends a `:` every 5 seconds; the host's watchdog ends the
   session once it has heard nothing from the client for 30 seconds, a file
-  being uploaded growing counting as word from it.
+  being uploaded growing counting as word from it. What it counts is in a
+  directory the session makes for itself, mode 0700, in `$TMPDIR`, `/tmp` or
+  the home directory, the first that lets it: nothing another user puts at
+  its name is written through. That `mkdir` says it made the directory is
+  not enough, as some say so of one another user made at that moment: it is
+  used only where one look with `ls` finds a directory, not a link, that is
+  this user's and that no one else may write to, and the files in it are
+  made exclusively. What is not known to be the session's own is left as it
+  is. Where none will do, there is no watchdog until the monitor is there.
 - **Uploading.** Where the host cannot download the release, or check its
   SHA-256, the client sends the upload's script, then the binary as it is,
   or, for a development build, a tar of its source, which the host's `cat`
@@ -205,7 +218,11 @@ See [Connections](architecture.md#connections) for its options.
 4. Both ends ready: one control pipe, both ways.
 
 The client also times the round trip on it, by `Ping` and `Pong`, which
-says how many streams the transfer has.
+says how many streams the transfer has: once, the least of three, as soon as
+both ends are ready, while the servers start. So no one waits for it alone,
+and a watch's later rounds do not time it again. What else goes over the
+link meanwhile is small, and does not make it longer: from 0.2 to 14 ms it
+came out the same as alone (2027-01-02, simulated).
 
 ### Sudo's check
 
@@ -315,7 +332,7 @@ its control connection, however the watch ends.
    side, and is ready: the manifest, the data, the answers and control.
 
 Each of the K streams is made so, numbered 0 to K−1, where
-K = min(8, max(1, ⌈RTT ÷ 15 ms⌉)), the round trip to the farthest host as
+K = min(8, max(1, ⌈RTT ÷ 2 ms⌉)), the round trip to the farthest host as
 the link times it, and one on this machine; `Proceed` tells each server
 how many. The first carries every pipe; the others carry the data's chunks
 alone.
@@ -379,6 +396,15 @@ the socket ([A handover](#a-handover)). Then as above, without `01`. What
 the shell prints comes before the start mark, and the reader skips it;
 what the shell left running writes after it only into the protocol, which
 fails the transfer.
+
+Each such channel is a session, of which `sshd` lets through only so many,
+so the streams are at most four, or two between hosts; see
+[Connections](architecture.md#connections). To a server on a host from one
+on this machine, each stream's channel starts before either server gets
+`Proceed`: the client reads up to its start mark, and then `Proceed` says
+how many came. The client then writes the header on each, and hands the
+server on this machine its end, the header and a start mark of the
+client's in it.
 
 ## How a connection carries pipes
 
@@ -461,7 +487,7 @@ messages on control and the reports are [packets](#messages).
 
 | Number | Pipe | Direction | Carries | Window |
 |---|---|---|---|---|
-| 0 | control | both | the client's `Proceed` and `Snapshot`; the server's metrics and what the stream carried, every second, its snapshot, its failure, and that its peer is done | none |
+| 0 | control | both | the client's `Proceed`, `Snapshot` and `Streams`; the server's metrics and what the stream carried, every second, its snapshot, whether its streams came and started, its failure, and that its peer is done | none |
 | 1 | reports | server → client | counts, the paths a dry run lists, warnings, queues, the files being transferred, the latest deleted, what the threads are busy with, levels; last, the profile | 1 MiB |
 
 **A stream**
@@ -597,6 +623,7 @@ before the pipes, and are not used again.
 | `Proceed { guard, streams }` | client → server | it may go on: what it must never go into or delete, and how many streams come |
 | `Error { message }` | server → client, as its answer; peer → peer, on the stream | the sender failed, and stops |
 | `Snapshot` | client → server | where are its threads |
+| `Streams` | client → server | whether its streams came, as a channel of one ended, or is late |
 | `Unreadable { reason }` | server → client | a Source refuses the `Hello`, as its root cannot be read, and exits; the client exits with 23 |
 
 `Control` also has `Done`, which nothing sends: a Destination's being done
@@ -640,11 +667,12 @@ goes in the answers, a server's on its control pipe as a report.
 | `Look`, `Looked { id, outside }` | client → monitor, back | how what it started looks from outside |
 
 **`Report`**, from a server to the client: on its control pipe, `Metrics`
-and `Carried`, every second, `Snapshot`, `Failed` and `Done`; on its
-reports pipe, `Counts`, `Listed`, `Said`, `Queues`, `Transferring`,
-`Deleted`, `Busy`, `Levels`, and last `Profile`. The watcher's, on its
-control pipe: `Watching`, `Changed`, and `Unwatched { path, why }`.
-`Round` and `Waiting`, a watch's round starting and what it waits for
+and `Carried`, every second, `Joined`, its streams having come, `Started`,
+each having started, `Lacking`, the answer to `Streams` where not all came,
+`Snapshot`, `Failed` and `Done`; on its reports pipe, `Counts`, `Listed`,
+`Said`, `Queues`, `Transferring`, `Deleted`, `Busy`, `Levels`, and last
+`Profile`. The watcher's, on its control pipe: `Watching`, `Changed`, and
+`Unwatched { path, why }`. `Round` and `Waiting`, a watch's round starting and what it waits for
 between rounds, are the client's own, for its display, as `Busy` and
 `Levels` are, and go on no connection.
 

@@ -424,6 +424,18 @@ fn fake_ssh(directory: &Path) -> PathBuf {
 /// Watches SOURCE into a host, through the fake `ssh`, each round that
 /// changed something summed up as it ends.
 fn watch_to_host(temp: &Path, seconds: &str, source: &Path, destination: &Path) -> Child {
+    let program = Path::new(env!("CARGO_BIN_EXE_ferry"));
+    watch_to_host_by(program, temp, seconds, source, destination)
+}
+
+/// As [`watch_to_host`], the host's Ferry being `program`.
+fn watch_to_host_by(
+    program: &Path,
+    temp: &Path,
+    seconds: &str,
+    source: &Path,
+    destination: &Path,
+) -> Child {
     fs::create_dir_all(temp.join("home")).unwrap();
     let ssh = fake_ssh(temp);
     watch(
@@ -432,14 +444,18 @@ fn watch_to_host(temp: &Path, seconds: &str, source: &Path, destination: &Path) 
             "--watch".as_ref(),
             seconds.as_ref(),
             "--remote-ferry".as_ref(),
-            env!("CARGO_BIN_EXE_ferry").as_ref(),
+            program.as_ref(),
             "--remote-join".as_ref(),
             "--progress".as_ref(),
             contents(source).as_os_str(),
             format!("host:{}", destination.display()).as_ref(),
         ],
         &temp.join("log"),
-        &[("FERRY_SSH", &ssh), ("FERRY_HOME", &temp.join("home"))],
+        &[
+            ("FERRY_SSH", &ssh),
+            ("FERRY_HOME", &temp.join("home")),
+            ("FERRY_TEST_BEAT_LOG", &temp.join("beats")),
+        ],
     )
 }
 
@@ -459,6 +475,92 @@ fn a_watch_to_a_host_carries_each_change_over() {
         destination.join("b").exists() && !destination.join("a").exists()
     });
     interrupt(&mut child, &log);
+    // The round trip, which does not change with a round, is timed once:
+    // three pings, whatever the rounds.
+    let beats = fs::read_to_string(temp.path().join("beats")).unwrap();
+    assert_eq!(beats.matches("client pinged").count(), 3, "{beats}");
+}
+
+/// A watch whose Ferry on the host is gone, as one another install removed,
+/// ends with its next round, and says why: with `--remote-join`, each
+/// channel of that round runs it.
+#[test]
+fn a_watch_whose_ferry_on_the_host_is_gone_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let destination = temp.path().join("destination");
+    let log = temp.path().join("log");
+    let program = temp.path().join("ferry");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferry"), &program).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "a").unwrap();
+    let mut child = watch_to_host_by(&program, temp.path(), "0", &source, &destination);
+    until("the first round", &log, || destination.join("a").exists());
+    fs::remove_file(&program).unwrap();
+    fs::write(source.join("b"), "b").unwrap();
+    ended(&mut child, &log, 1);
+    let said = ferry_said(&log);
+    let last = said.lines().last().unwrap_or_default();
+    assert!(last.contains("the Ferry it runs there is gone"), "{said}");
+}
+
+/// A host's monitor marks the build it runs used for as long as it runs, so
+/// that an install by another client, which removes old builds but those
+/// used in the last hour, leaves it for the watch's later rounds; and leaves
+/// alone a directory that is no build's, as `--remote-ferry` may name.
+#[test]
+fn a_watch_keeps_its_build_on_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "a").unwrap();
+    fs::create_dir(temp.path().join("home")).unwrap();
+    let ferry = env!("CARGO_BIN_EXE_ferry");
+    let build = Command::new(ferry).arg("build-id").output().unwrap().stdout;
+    let build = String::from_utf8(build).unwrap().trim().to_owned();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    let used = |directory: &Path| fs::metadata(directory).unwrap().modified().unwrap();
+    let ssh = fake_ssh(temp.path());
+    for (directory, marked) in [
+        (temp.path().join("bin").join(&build), true),
+        (temp.path().join("mine").join(&build), false),
+    ] {
+        fs::create_dir_all(&directory).unwrap();
+        fs::copy(ferry, directory.join("ferry")).unwrap();
+        let destination = temp.path().join(format!("destination-{marked}"));
+        let log = temp.path().join("log");
+        let mut child = watch(
+            &[
+                "copy".as_ref(),
+                "--watch=0".as_ref(),
+                "--remote-join".as_ref(),
+                "--remote-ferry".as_ref(),
+                directory.join("ferry").as_os_str(),
+                contents(&source).as_os_str(),
+                format!("host:{}/", destination.display()).as_ref(),
+            ],
+            &log,
+            &[
+                ("FERRY_SSH", &ssh),
+                ("FERRY_HOME", &temp.path().join("home")),
+                ("FERRY_TEST_BUILD_USED", Path::new("1")),
+            ],
+        );
+        until("the first round", &log, || destination.join("a").exists());
+        fs::File::open(&directory)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        if marked {
+            until("the build marked used", &log, || {
+                used(&directory) > long_ago + Duration::from_secs(3600)
+            });
+        } else {
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(used(&directory), long_ago);
+        }
+        interrupt(&mut child, &log);
+    }
 }
 
 #[test]
@@ -489,4 +591,89 @@ fn a_watch_whose_connection_drops_ends() {
     ended(&mut child, &log, 1);
     let said = fs::read_to_string(&log).unwrap();
     assert!(said.contains("host: the connection to it ended"), "{said}");
+}
+
+/// What each of Ferry's processes that lasts holds: how many descriptors,
+/// and threads, by process ID, from `root` down, `/proc` as it is now.
+#[cfg(target_os = "linux")]
+fn held(root: u32) -> std::collections::BTreeMap<u32, (usize, usize)> {
+    let parents: Vec<(u32, u32)> = fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| {
+            let pid = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (_, rest) = stat.rsplit_once(')')?;
+            Some((pid, rest.split_whitespace().nth(1)?.parse().ok()?))
+        })
+        .collect();
+    let mut ours = vec![root];
+    let mut at = 0;
+    while let Some(&parent) = ours.get(at) {
+        ours.extend(parents.iter().filter(|(_, of)| *of == parent).map(|p| p.0));
+        at += 1;
+    }
+    let count = |path: String| fs::read_dir(path).map_or(0, Iterator::count);
+    ours.into_iter()
+        .map(|pid| {
+            let held = (
+                count(format!("/proc/{pid}/fd")),
+                count(format!("/proc/{pid}/task")),
+            );
+            (pid, held)
+        })
+        .collect()
+}
+
+/// However many rounds a watch of a host has, nothing it holds grows: not
+/// the client's descriptors and threads, nor those of Ferry's monitor, or
+/// the watcher. One descriptor kept for each round would end a watch that
+/// lasts for days, out of them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_watch_of_a_host_holds_no_more_round_after_round() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let destination = temp.path().join("destination");
+    let log = temp.path().join("log");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "0").unwrap();
+    let mut child = watch_to_host(temp.path(), "0", &source, &destination);
+    let root = child.id();
+    let round = |number: usize| {
+        let content = "x".repeat(number + 1);
+        fs::write(source.join("a"), &content).unwrap();
+        until("a round", &log, || {
+            read(&destination.join("a")).as_deref() == Some(&content)
+        });
+    };
+    (0..3).for_each(round);
+    // The first session's heartbeat ends at its next beat, up to 5 s after
+    // the host's monitor took the session's place: the link's is the one
+    // left.
+    until("the first session's heartbeat's end", &log, || {
+        let threads = fs::read_dir(format!("/proc/{root}/task")).unwrap();
+        let names = threads.filter_map(|thread| read(&thread.ok()?.path().join("comm")));
+        names.filter(|name| name.trim() == "heartbeat").count() == 1
+    });
+    // Between rounds, once what ran in one is gone: what stays the same for
+    // a while.
+    let settled = || {
+        let mut last = held(root);
+        let mut since = Instant::now();
+        until("a round's end", &log, || {
+            let now = held(root);
+            if now != last {
+                last = now;
+                since = Instant::now();
+            }
+            since.elapsed() > Duration::from_millis(500)
+        });
+        last
+    };
+    let before = settled();
+    (3..13).for_each(round);
+    let after = settled();
+    assert!(before.len() > 2, "{before:?}");
+    assert_eq!(before, after, "descriptors and threads, by process");
+    interrupt(&mut child, &log);
 }

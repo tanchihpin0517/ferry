@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -49,6 +49,8 @@ pub struct Monitor {
     next: AtomicU32,
     /// The level the link to it is compressed at, if it is.
     compress: Option<i32>,
+    /// The round trip to it, once it is timed.
+    round_trip: Arc<OnceLock<Option<Duration>>>,
 }
 
 /// What the monitor said of what it started, and whether it is gone.
@@ -60,11 +62,13 @@ struct Said {
 
 #[derive(Default)]
 struct SaidState {
-    /// How each ended, and what it said on standard error, or why it could
-    /// not be started, by its ID.
-    ended: HashMap<u32, std::result::Result<(ExitStatus, Vec<u8>), String>>,
+    /// How each ended, once it has, by its ID: of those a [`Launched`] is
+    /// there to ask for, and no others, as a watch starts servers round
+    /// after round.
+    ended: HashMap<u32, Option<EndedSo>>,
     /// The servers it started, as the client's monitor has them, by ID: told
-    /// what the monitor says of each.
+    /// what the monitor says of each, until it ended. Each holds a
+    /// descriptor.
     workers: HashMap<u32, Node>,
     /// The connection it is followed by ended: it says nothing more.
     gone: bool,
@@ -73,6 +77,21 @@ struct SaidState {
     broke: Option<String>,
     /// When the answer to each `Ping` came, by its ID.
     pongs: HashMap<u32, Instant>,
+}
+
+/// How something the monitor started ended, and what it said on standard
+/// error, or why it could not be started.
+type EndedSo = std::result::Result<(ExitStatus, Vec<u8>), String>;
+
+impl SaidState {
+    /// What `id` is ended `so`: kept for what waits for it, if anything
+    /// does. Returns the server it is, of which nothing more is said.
+    fn ended(&mut self, id: u32, so: EndedSo) -> Option<Node> {
+        if let Some(ended) = self.ended.get_mut(&id) {
+            *ended = Some(so);
+        }
+        self.workers.remove(&id)
+    }
 }
 
 /// The connection the monitor is followed by, as the client writes it: its
@@ -145,49 +164,19 @@ impl Monitor {
             said: Arc::new(Said::default()),
             next: AtomicU32::new(0),
             compress,
+            round_trip: Arc::new(OnceLock::new()),
         });
         monitor.follow()?;
         Ok(monitor)
     }
 
-    /// The round trip to the host's monitor, over the link, its heartbeat's
-    /// way: the least of three, each answered at once; none once the link
-    /// is gone. What waits for the answer waits as the link lives, as the
+    /// The round trip to the host's monitor, over the link, timed once, as
+    /// it is followed, while the servers start, so that no one waits for it
+    /// alone, and a watch's later rounds not at all; none once the link is
+    /// gone. What waits for the answer waits as the link lives, as the
     /// heartbeat says.
     pub fn round_trip(&self) -> Option<Duration> {
-        let writing = Arc::clone(
-            &self
-                .following
-                .lock()
-                .expect("not poisoned")
-                .as_ref()?
-                .writing,
-        );
-        let mut least: Option<Duration> = None;
-        for _ in 0..3 {
-            let id = self.next.fetch_add(1, Ordering::Relaxed);
-            let sent = Instant::now();
-            {
-                let mut out = writing.lock().expect("not poisoned");
-                let out = out.as_mut()?;
-                protocol::send(out, &Message::Ping { id })
-                    .and_then(|()| Ok(out.flush()?))
-                    .ok()?;
-            }
-            let mut state = self.said.state.lock().expect("not poisoned");
-            let came = loop {
-                if let Some(came) = state.pongs.remove(&id) {
-                    break came;
-                }
-                if state.gone {
-                    return None;
-                }
-                state = self.said.changed.wait(state).expect("not poisoned");
-            };
-            let round_trip = came.saturating_duration_since(sent);
-            least = Some(least.map_or(round_trip, |least| least.min(round_trip)));
-        }
-        least
+        *self.round_trip.wait()
     }
 
     /// Opens the connection the monitor is followed by, the first way that
@@ -329,14 +318,17 @@ impl Monitor {
                     Ok(Message::NotStarted { id, reason }) => (id, Err(reason)),
                     _ => continue,
                 };
-                if let (Some(worker), Ok((status, _))) = (worker(id), &ended) {
-                    worker.ended(*status);
+                let status = ended.as_ref().ok().map(|(status, _)| *status);
+                // The client's monitor hears of it before what waits for it
+                // does.
+                let mut state = said.state.lock().expect("not poisoned");
+                if let Some(worker) = state.ended(id, ended) {
+                    match status {
+                        Some(status) => worker.ended(status),
+                        None => worker.not_started(),
+                    }
                 }
-                said.state
-                    .lock()
-                    .expect("not poisoned")
-                    .ended
-                    .insert(id, ended);
+                drop(state);
                 said.changed.notify_all();
             };
             // Ended, or broken, the link says no more: its monitor is gone,
@@ -348,6 +340,13 @@ impl Monitor {
             drop(state);
             said.changed.notify_all();
         });
+        {
+            let (writing, said) = (Arc::clone(&writing), Arc::clone(&self.said));
+            let round_trip = Arc::clone(&self.round_trip);
+            crate::threads::spawn("round-trip", move || {
+                let _ = round_trip.set(time(&writing, &said));
+            });
+        }
         *self.following.lock().expect("not poisoned") = Some(Following { writing, carrier });
         Ok(())
     }
@@ -401,7 +400,7 @@ impl Monitor {
         };
         let mut output = Vec::new();
         let _ = wire.read_to_end(&mut output);
-        let ended = launched.ended(&mut carrier);
+        let ended = launched.ended(&mut carrier, Some(Timing::wanted().silence));
         // What carries its connection ends as the connection has: waited
         // for, unless the host is lost meanwhile.
         if let Some(carrier) = &carrier {
@@ -437,22 +436,21 @@ impl Monitor {
         let name = format!("the channel to {}", self.place);
         let mut wire = self.connect(under, &name)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        if let Some(worker) = worker {
-            self.said
-                .state
-                .lock()
-                .expect("not poisoned")
-                .workers
-                .insert(id, worker.clone());
+        {
+            let mut state = self.said.state.lock().expect("not poisoned");
+            state.ended.insert(id, None);
+            if let Some(worker) = worker {
+                state.workers.insert(id, worker.clone());
+            }
         }
-        protocol::send(&mut wire, &Message::Launch { id, what })
-            .and_then(|()| Ok(wire.write_all(first)?))
-            .with_context(|| format!("ask the monitor on {} to start a server", self.place))?;
-        let carrier = wire.take_carrier();
         let launched = Launched {
             id,
             monitor: Arc::clone(self),
         };
+        protocol::send(&mut wire, &Message::Launch { id, what })
+            .and_then(|()| Ok(wire.write_all(first)?))
+            .with_context(|| format!("ask the monitor on {} to start a server", self.place))?;
+        let carrier = wire.take_carrier();
         Ok((wire, Program::Launched { carrier, launched }))
     }
 }
@@ -499,6 +497,41 @@ fn beat(timing: Timing, writing: &Arc<Mutex<Option<PipeWriter>>>, scope: super::
     });
 }
 
+/// Times the round trip on the link that `writing` writes, its answers
+/// noted in `said`: the least of [`PINGS`], each answered at once, as what
+/// else the client and the host do meanwhile may hold one up, and none
+/// makes one shorter; none once the link is gone.
+fn time(writing: &Mutex<Option<PipeWriter>>, said: &Said) -> Option<Duration> {
+    let mut least: Option<Duration> = None;
+    for id in 0..PINGS {
+        let sent = Instant::now();
+        {
+            let mut out = writing.lock().expect("not poisoned");
+            let out = out.as_mut()?;
+            crate::inject::beat("client pinged");
+            protocol::send(out, &Message::Ping { id })
+                .and_then(|()| Ok(out.flush()?))
+                .ok()?;
+        }
+        let mut state = said.state.lock().expect("not poisoned");
+        let came = loop {
+            if let Some(came) = state.pongs.remove(&id) {
+                break came;
+            }
+            if state.gone {
+                return None;
+            }
+            state = said.changed.wait(state).expect("not poisoned");
+        };
+        let round_trip = came.saturating_duration_since(sent);
+        least = Some(least.map_or(round_trip, |least| least.min(round_trip)));
+    }
+    least
+}
+
+/// How many times the round trip to a host is timed.
+const PINGS: u32 = 3;
+
 /// What came of something the monitor ran to its end.
 pub enum Ran {
     /// It ran, wrote `output`, said `said` on standard error, and ended so.
@@ -511,39 +544,70 @@ pub enum Ran {
     NotStarted(String),
 }
 
-/// Something the monitor started, as the client waits for it to end.
+/// Something the monitor started, as the client waits for it to end: how it
+/// did is kept while this is.
 pub struct Launched {
     id: u32,
     monitor: Arc<Monitor>,
 }
 
+impl Drop for Launched {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.monitor.said.state.lock() {
+            state.ended.remove(&self.id);
+        }
+    }
+}
+
 impl Launched {
     /// Waits until the monitor says how it ended. Should the monitor be
     /// gone first, as when its SSH connection dropped, `carrier`, what
-    /// carries its connection, says why.
-    pub(super) fn wait(&self, carrier: &mut Option<Child>) -> Result<ExitStatus> {
-        self.ended(carrier)?
+    /// carries its connection, says why. Given `within`, the monitor is to
+    /// say so by then, or it never will, and its end is waited for no more.
+    pub(super) fn wait(
+        &self,
+        carrier: &mut Option<Child>,
+        within: Option<Duration>,
+    ) -> Result<ExitStatus> {
+        self.ended(carrier, within)?
             .map(|(status, _)| status)
             .map_err(|reason| anyhow!("it could not be started: {reason}"))
     }
 
     /// Waits until the monitor says how it ended, or why it could not be
     /// started; as [`Launched::wait`].
-    fn ended(
-        &self,
-        carrier: &mut Option<Child>,
-    ) -> Result<std::result::Result<(ExitStatus, Vec<u8>), String>> {
+    fn ended(&self, carrier: &mut Option<Child>, within: Option<Duration>) -> Result<EndedSo> {
         let said = &self.monitor.said;
+        let due = within.map(|within| (Instant::now() + within, within));
         let mut state = said.state.lock().expect("not poisoned");
         loop {
-            if let Some(ended) = state.ended.remove(&self.id) {
+            if let Some(ended) = state.ended.get_mut(&self.id).and_then(Option::take) {
                 return Ok(ended);
             }
             if state.gone {
                 drop(state);
                 return Err(self.gone(carrier));
             }
-            state = said.changed.wait(state).expect("not poisoned");
+            let Some((due, within)) = due else {
+                state = said.changed.wait(state).expect("not poisoned");
+                continue;
+            };
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if let Some(worker) = state.workers.remove(&self.id) {
+                    worker.not_started();
+                }
+                bail!(
+                    "Ferry's monitor on {} did not say how it ended within {} s",
+                    self.monitor.place,
+                    within.as_secs()
+                );
+            }
+            state = said
+                .changed
+                .wait_timeout(state, left)
+                .expect("not poisoned")
+                .0;
         }
     }
 
@@ -575,5 +639,32 @@ impl Launched {
                 self.monitor.place
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing is kept of a server that ended, but how it did, and that
+    /// only while something may ask.
+    #[test]
+    fn nothing_is_kept_of_what_ended() {
+        let mut state = SaidState::default();
+        let ended = || Ok((ExitStatus::from_raw(0), Vec::new()));
+        for id in 0..2 {
+            state.workers.insert(id, Node::detached().unwrap());
+        }
+        // The first is asked after; the second no more.
+        state.ended.insert(0, None);
+        for id in 0..2 {
+            assert!(state.ended(id, ended()).is_some());
+        }
+        assert!(state.workers.is_empty());
+        assert_eq!(state.ended.keys().collect::<Vec<_>>(), [&0]);
+        assert!(state.ended[&0].is_some());
+        // Said again, or of what was no server, it is no one's.
+        assert!(state.ended(7, ended()).is_none());
+        assert_eq!(state.ended.len(), 1);
     }
 }

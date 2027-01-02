@@ -56,8 +56,8 @@ then; elsewhere, as on macOS or NFS, it is written to a temporary name beside
 it, and renamed into place. A symlink, file, or empty directory where a
 directory or file belongs is replaced. A directory with anything in it, where
 a file belongs, is left alone by `copy`: that file fails, and the rest is
-copied. `sync` removes the directory, with all it holds, and a dry run lists
-it as `deleting name/`.
+copied, and a dry run says the same. `sync` removes the directory, with all
+it holds, and a dry run lists it as `deleting name/`.
 
 SOURCE and DESTINATION themselves are looked at first, before anything
 changes. `sync` works only from a directory into a directory, or into a
@@ -93,6 +93,10 @@ it, as rsync does by default. What SOURCE lists but cannot read is still in
 its listing, as unreadable: DESTINATION's entry of that name is left as it
 is, neither copied over nor deleted, and the path is reported. A directory
 SOURCE cannot list has nothing listed, so nothing in it is deleted either.
+Nor is anything in DESTINATION that Ferry cannot look at, as where a network
+filesystem fails for a moment, and so cannot tell whether the rules or `-x`
+keep it: it stays, with the directories that hold it, and is reported, and
+the exit status is 23.
 
 A transfer that stops partway may so leave DESTINATION with less than it
 had: what was deleted, and not yet what replaces it, as when a file moved
@@ -170,7 +174,9 @@ not built yet, and is refused.
 
 On Ctrl-C, or `SIGTERM` or `SIGHUP`, Ferry stops: each server, on this
 machine and on each host, is told to, removes the temporary files of files
-not finished, and ends, and Ferry waits for them, saying what it still waits
+not finished, gives the directories it made writable to work in, which their
+owner may not write in, the permissions they had, and ends, and Ferry waits
+for them, saying what it still waits
 for once that takes over a second, and how each looks from outside; a
 second Ctrl-C within 3 seconds stops at once, and a later one says again
 what it waits for. The `ssh` Ferry started to hold each SSH connection is
@@ -178,10 +184,38 @@ then ended, as it is when the transfer fails, as when the Source fails or a
 connection drops. When Ferry is killed with `SIGKILL`, the servers stop and
 clean up all the same, finding Ferry gone, at once on this machine, and on a
 host once its connection ends, or within 30 seconds of silence; only the
-`ssh` holding the connection stays. A file written without a name leaves
-nothing behind, even when Ferry is killed. Files already in place are
+`ssh` holding the connection stays. Files already in place are
 complete, so the next run sends only what is missing. A server that is
 stopped, as by Ctrl-Z or `SIGSTOP`, is said to be, and waited for.
+
+Only the server at DESTINATION itself killed outright, with no chance to
+clean up, can leave something behind: by `SIGKILL`, as from the system out
+of memory, by the machine going down, or by a second Ctrl-C within 3
+seconds of the first. A file still being written without a name goes with
+it. What may stay is a temporary file, beside the one it was for, named
+`.NAME.ferry-` and 16 hexadecimal digits, or, for a long name, `.ferry-` and
+the digits:
+
+- on Linux, where files are written without a name, only as one replaces
+  what is there, or a symlink or special file is made: it has the temporary
+  name for the moment before it is renamed, and its content is whole, and so
+  is what it was to replace, but for what the machine, going down, had not
+  yet put on storage;
+- where files are written under a temporary name, as on macOS or NFS, each
+  file being written, in part.
+
+The next `sync` deletes them, as it does whatever SOURCE does not have,
+unless a rule leaves them out. `copy`, which deletes nothing, leaves them:
+it cannot tell them from those of another Ferry at work there. To remove
+them by hand, make sure no Ferry is writing to DESTINATION, list them, look
+at the list, and then run the same with `-delete` at its end:
+
+```sh
+find DESTINATION -name '.*ferry-????????????????'
+```
+
+A directory Ferry made writable to work in may stay so too; the next run
+that goes into it gives it SOURCE's permissions.
 
 Sockets and devices that cannot be created without privilege are left out,
 with a warning once, a count, and a few of the paths:
@@ -317,8 +351,10 @@ as rsync's do, which match as rsync's match, decided on 2026-11-02:
 they match stays, and so does a directory that holds such, though the rest
 of what it holds is deleted, which a warning says; a file of SOURCE where
 DESTINATION has such a directory fails. `--delete-excluded` deletes it all,
-as rsync's does; `copy`, which deletes nothing, refuses it. A dry run lists
-none of what is left out, and counts what a run would delete.
+as rsync's does; `copy`, which deletes nothing, refuses it. A dry run warns
+and fails as the run would, lists none of what is left out, nor the
+directory that stays, but what in it would go, and counts what a run would
+delete.
 
 Refused before anything happens, with status 2: a pattern no path can
 match, one with an empty part, or `.` or `..` for one, such as `./build`
@@ -348,7 +384,7 @@ are not built.
 | `--fsync` | Not built yet: refused, with exit status 2. Ferry does not `fsync` what it writes; see [Synopsis](#synopsis) |
 | `--no-fsync` | Does nothing, as nothing is fsynced: taken so that a command line written for Ferry 0.16 or before, which synced unless given it, still runs. rsync has no such option |
 | `--numeric-ids` | Keep owners' numeric user and group IDs, instead of mapping them by name. As rsync's option of the same name |
-| `-x`, `--one-file-system` | Stay on the filesystem each root is on. The scan goes into no directory on another, a mount point: the mount point is copied, as a directory, but not what it holds, and what the Destination has in it is left as it is. `sync` deletes nothing in a directory on another filesystem than the Destination's root, nor such a directory; one that holds such a directory is kept, with it, and the rest of what it holds is deleted, which a warning says. A dry run lists that one as to be deleted all the same. Without `-x`, both go into mount points, as rsync's do. As rsync's `-x`, given once. rsync's `-xx`, which leaves mount points out altogether, so that `sync` deletes what the Destination has at their names, is not built: `-x` given twice is refused |
+| `-x`, `--one-file-system` | Stay on the filesystem each root is on. The scan goes into no directory on another, a mount point: the mount point is copied, as a directory, but not what it holds, and what the Destination has in it is left as it is. `sync` deletes nothing in a directory on another filesystem than the Destination's root, nor such a directory; one that holds such a directory is kept, with it, and the rest of what it holds is deleted, which a warning says, a dry run's as a run's. Without `-x`, both go into mount points, as rsync's do. As rsync's `-x`, given once. rsync's `-xx`, which leaves mount points out altogether, so that `sync` deletes what the Destination has at their names, is not built: `-x` given twice is refused |
 | `--modify-window SECONDS` | Count mtimes up to `SECONDS` apart as the same. `0`, the default, compares whole seconds; `2` suits FAT; `-1` compares nanoseconds too; no other negative number is taken. As rsync's option of the same name |
 | `-y`, `--yes` | Agree without asking to install Ferry on a host |
 | `--exclude PATTERN` | Leave out what PATTERN matches: neither copied nor, by `sync`, deleted. Each `--exclude`, `--include`, `--exclude-from` and `--include-from` is a rule, or rules, tried in the order given; see [What is left out](#what-is-left-out) |
@@ -418,8 +454,23 @@ deleting sub/stale/
 A directory it would delete is listed alone, not what it holds, but the
 summary counts all of it: to count, the dry run goes into each directory a
 run would delete, as rsync's dry run does, which on a large tree takes
-time. A directory it may not read counts as one, as only a run lets its
-owner in.
+time. Where a directory would stay, as it holds what the rules leave out,
+or, with `-x`, another filesystem, the dry run says so, as the run would,
+and lists what in it would go instead: `deleting old/gone.txt`. A directory
+it may not read counts as one, as only a run lets its owner in, and is
+taken to go.
+
+The exit status is the one the run would have, as far as it can be known
+without changing anything: an entry that would fail, as a file where a
+directory stays, is said, and not listed, and the dry run exits with 23.
+What only trying finds, as a permission refused, a drive full, or, without
+`-x`, a mount point where something is to be deleted or replaced, which the
+system does not let go of, it does not say, as rsync's dry run does not; of a
+mount point in a file's way with anything in it, `copy`'s says that it is not
+empty, where the run says that it is busy. And listing what would go of a
+directory that stays may take temporary files, where a run deletes as it
+goes: past 64 MiB of names, in `TMPDIR`, without which the dry run stops, and
+exits with 1.
 
 An unchanged tree prints nothing.
 
@@ -642,10 +693,10 @@ the host's one session, before that becomes Ferry's monitor:
    for the host's platform, from GitHub Releases, with `curl` or `wget`,
    checked against the SHA-256 that the release's `SHA256SUMS` lists for
    it, which the client fetches and keeps in `~/.ferry/releases/<version>/`.
-   Where the host cannot download it, or check it, the client downloads the
-   binary itself, checks it against the same list, keeps it there, and
-   uploads it over SSH instead, so the host needs neither network access
-   nor a toolchain. Releases are for Linux and macOS on x86_64 and aarch64;
+   Where the host cannot download it, or check it, or nothing comes for 20
+   seconds, the client downloads the binary itself, checks it against the
+   same list, keeps it there, and uploads it over SSH instead, so the host
+   needs neither network access nor a toolchain. Releases are for Linux and macOS on x86_64 and aarch64;
    on any other host, use `--remote-ferry`. The host installs a download or
    an upload only once its SHA-256, and an upload's size, match, and it
    runs there: one cut short installs nothing, and the next run installs it
@@ -661,9 +712,9 @@ Only a binary from a GitHub release is a release build. One built from
 source, even with `cargo install` or `--release`, is a dev build.
 
 A host keeps the three most recently used builds. Using or installing a
-build removes the others, but for any used in the last hour. On a host with
-no `find` that tells how long ago a build was used, all but the three are
-removed.
+build removes the others, but for any used in the last hour, or in use
+still, as by a `--watch`. On a host with no `find` that tells how long ago
+a build was used, all but the three are removed.
 
 Ferry never changes the host's `PATH`, and never runs a `ferry` found there.
 
@@ -687,7 +738,22 @@ never during the transfer.
   else over channels, which run none, as `ssh -W` opens them: where `sshd`
   forwards to no Unix socket, to a port on loopback, each connection giving
   a secret first. Only with `--remote-join` does each connection run in a
-  session of its own.
+  session of its own. `sshd` lets one SSH connection have 10 at once, its
+  `MaxSessions`, unless told otherwise; Ferry then takes at most 9, and
+  goes on with fewer streams where it lets through fewer, down to one,
+  which takes 4 in all.
+- **Encrypted with AES-GCM first.** On an SSH connection of its own, Ferry
+  has `ssh` prefer `aes128-gcm@openssh.com`, about twice as fast as
+  OpenSSH's own first choice where both processors have AES instructions,
+  as nearly all do but those of some small ARM boards. Ferry sees only this
+  machine's; should a host without them be slower for it, or should you
+  want other ciphers, set `Ciphers` for it in `~/.ssh/config`, such as
+  `Ciphers -aes128-gcm@openssh.com`, which takes it out: where your
+  configuration, or the system's, makes the list another than `ssh`'s own,
+  Ferry leaves it as it is.
+- **No other login.** What Ferry runs on the host goes over this SSH
+  connection or fails: it never logs in again by itself, nor asks for a
+  password later.
 - **Everything goes over it.** The host's one session, which probes the
   host, installs Ferry, and becomes Ferry's monitor; the servers the
   monitor starts; and the transfer's streams all go over the host's one

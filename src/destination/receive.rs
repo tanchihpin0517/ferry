@@ -194,7 +194,7 @@ pub(super) fn read_manifest(
                 full: profile::State::ToStat,
             },
             |comparison: Comparison| {
-                let (path, entries, last, ownership, prepared) = match comparison {
+                let (path, entries, last, ownership, let_in, prepared) = match comparison {
                     Comparison::Unlistable(path) => {
                         return Event::Unlistable {
                             path,
@@ -206,18 +206,18 @@ pub(super) fn read_manifest(
                         entries,
                         last,
                         ownership,
+                        let_in,
                         prepared,
-                    } => (path, entries, last, ownership, prepared),
+                    } => (path, entries, last, ownership, let_in, prepared),
                 };
                 let directory = prepared.directory.as_ref().ok().cloned().flatten();
-                let let_in = prepared.let_in;
                 let refused = prepared.refused;
                 let unreadable = prepared.unreadable;
-                let verdicts =
+                let mut verdicts =
                     comparer.part(prepared.directory, &entries, &prepared.present, &ownership);
                 let mut extras = prepared.extras;
-                let mut kept = Vec::new();
-                let mut replacing = HashSet::new();
+                let (mut kept, mut undeleted) = (Vec::new(), Vec::new());
+                let mut replaced = None;
                 // Whether files are written in it without a name, as they may
                 // be while its extras are deleted: tried once, for one with
                 // extras, as a file is made, and let go of at once.
@@ -231,25 +231,21 @@ pub(super) fn read_manifest(
                     && let Some(directory) = &directory
                 {
                     let stopped = || stop.is_stopped();
-                    if options.delete {
-                        replacing = replacing_directories(directory, &entries, &verdicts);
-                        // A run deletes all a directory replaced held.
-                        let under = entries
-                            .iter()
-                            .filter(|entry| replacing.contains(&entry.id))
-                            .map(|entry| {
-                                remove::count(
-                                    directory.as_fd(),
-                                    &path,
-                                    &entry.name,
-                                    &state.keep,
-                                    &stopped,
-                                )
-                                .under
-                            })
-                            .sum();
-                        reporter.add(Count::Deleted, under);
-                    }
+                    let in_the_way = in_the_way(
+                        directory,
+                        &path,
+                        &entries,
+                        &prepared.present,
+                        &mut verdicts,
+                        options.delete.then_some(&state.keep),
+                        &stopped,
+                    );
+                    replaced = in_the_way
+                        .map(|(found, under)| {
+                            reporter.add(Count::Deleted, under);
+                            found
+                        })
+                        .transpose();
                     if let Some(Ok(listed)) = extras {
                         // One that cannot be read back is the decider's to
                         // stop the transfer for.
@@ -263,9 +259,9 @@ pub(super) fn read_manifest(
                                 reporter,
                                 &stopped,
                             ) {
-                                Ok((listed, aliases)) => {
-                                    kept = aliases;
-                                    Ok(listed)
+                                Ok(found) => {
+                                    (kept, undeleted) = (found.kept, found.failures);
+                                    Ok(found.listed)
                                 }
                                 Err(error) => Err(error),
                             },
@@ -283,7 +279,8 @@ pub(super) fn read_manifest(
                     extras,
                     unreadable,
                     kept,
-                    replacing,
+                    undeleted,
+                    replaced,
                     unnamed,
                     let_in,
                     refused,
@@ -334,7 +331,7 @@ pub(super) fn read_manifest(
                             job.ownership,
                             prepared,
                             applying,
-                        );
+                        )?;
                         comparisons.submit_reserved(job.sequence, comparison)?;
                         Ok(true)
                     },
@@ -366,7 +363,7 @@ pub(super) fn read_manifest(
                                 })?;
                             let comparison = for_the_stats(
                                 place.path, entries, last, ownership, prepared, applying,
-                            );
+                            )?;
                             comparisons.submit(comparison)?;
                         }
                         Part::Batch {
@@ -420,7 +417,7 @@ pub(super) fn read_manifest(
         let delete = options.delete;
         stages.spawn("compared", in_order, move |_, in_order| {
             let mut announcements = Announcements::new(Spill::default());
-            let mut holding = Holding::new(delete, Spill::default());
+            let mut holding = Holding::new(delete, Spill::default(), &applying.state.shown);
             for mut done in compared {
                 announcements.take(&mut done)?;
                 if !holding.take(done, |done| in_order.send(done).is_ok())? {
@@ -569,11 +566,12 @@ fn receive_records(
             Manifest::Root(entry) => {
                 check.root(&entry).map_err(refused)?;
                 // Applied before any batch comes, so before any is compared.
-                let (verdict, warned) = apply::root(&entry, applying)?;
+                let (verdict, warned, occupied) = apply::root(&entry, applying)?;
                 tell(Event::Root {
                     entry,
                     verdict,
                     warned,
+                    occupied,
                 })?;
             }
             Manifest::In { dir } => {
@@ -646,29 +644,31 @@ fn for_the_stats(
     entries: Vec<Entry>,
     last: bool,
     ownership: Arc<Ownership>,
-    prepared: Prepared,
+    mut prepared: Prepared,
     applying: &Applying,
-) -> Comparison {
+) -> Result<Comparison> {
     if path.is_empty()
         && let Ok(Some(directory)) = &prepared.directory
     {
-        hold_root(directory, applying);
+        hold_root(directory, applying)?;
     }
-    if let Some(mode) = prepared.let_in {
+    let let_in = prepared.let_in.is_some();
+    if let Some(let_in) = prepared.let_in.take() {
         applying
             .state
             .let_in
             .lock()
             .expect("not poisoned")
-            .insert(path.clone(), mode);
+            .insert(path.clone(), let_in);
     }
-    Comparison::Batch {
+    Ok(Comparison::Batch {
         path,
         entries,
         last,
         ownership,
+        let_in,
         prepared,
-    }
+    })
 }
 
 /// A batch handed to a lane: its place among the comparisons, and what to
@@ -715,6 +715,8 @@ enum Comparison {
         /// The directory's last batch.
         last: bool,
         ownership: Arc<Ownership>,
+        /// Its permissions were changed to work in it, with this batch.
+        let_in: bool,
         prepared: Prepared,
     },
     Unlistable(Vec<u8>),
@@ -723,34 +725,116 @@ enum Comparison {
 /// Holds the root as the comparison opened it, for what is under it to be
 /// reached from it; and, with `-x`, takes its filesystem for the one
 /// nothing is deleted off. The root's first part is compared before any
-/// other, so before anything is deleted.
-fn hold_root(directory: &Arc<OwnedFd>, applying: &Applying) {
+/// other, so before anything is deleted; should its filesystem not be told,
+/// the transfer stops.
+fn hold_root(directory: &Arc<OwnedFd>, applying: &Applying) -> Result<()> {
     applying.dirs.hold_root(Arc::clone(directory));
-    if applying.state.one_file_system
-        && let Ok(stat) = crate::fsys::fstat(&**directory)
-    {
+    if applying.state.one_file_system {
+        let stat = crate::fsys::fstat(&**directory)
+            .with_context(|| format!("find what filesystem {} is on", applying.root.display()))?;
         let _ = applying.state.keep.device.set(stat.dev);
     }
+    Ok(())
 }
 
-/// The entries of a part, in a dry run of `sync`, that would replace a
-/// directory, which a run deletes with all it holds: those of another kind,
-/// to be made, where `directory` has a directory by their name.
-fn replacing_directories(
+/// An entry a directory is in the way of, in a dry run of `sync`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct Replacing {
+    pub(super) id: FileId,
+    /// How many of [`Replaced::deleted`], the next ones, are its.
+    pub(super) deleted: usize,
+    /// It is to be protected, or holds what is: a run stops.
+    pub(super) protected: bool,
+}
+
+/// The entries of a part a directory is in the way of, in a dry run of
+/// `sync`.
+#[derive(Debug)]
+pub(super) struct Replaced {
+    /// Each entry, in order.
+    pub(super) entries: Vec<Replacing>,
+    /// What a run would delete for them, in that order, by its path from the
+    /// directory they are in: the one in the way, with all it holds; or,
+    /// where it would stay, what under it would not.
+    pub(super) deleted: Extras,
+}
+
+/// What a dry run finds of the directories in the way of a part's entries,
+/// those of another kind to be made where `directory`, at `path` from the
+/// root, has a directory by their name. A run of `sync` deletes each, with
+/// all it holds but what `keep` keeps; without `keep`, for `copy`, a run
+/// replaces an empty one alone. An entry whose way would not be clear fails,
+/// as a run would fail it: its verdict is then that of one that could not be
+/// compared. Returns the directories, if any, and how many entries under
+/// them a run would delete. Fails only where what it finds cannot go to disk.
+fn in_the_way(
     directory: &OwnedFd,
+    path: &[u8],
     entries: &[Entry],
-    verdicts: &Verdicts,
-) -> HashSet<FileId> {
-    entries
+    present: &[bool],
+    verdicts: &mut Verdicts,
+    keep: Option<&fsys::Keep>,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<(Option<Replaced>, u64)> {
+    let (mut replaced, mut under) = (None, 0);
+    for ((entry, verdict), _) in entries
         .iter()
-        .zip(&verdicts.verdicts)
-        .filter(|(entry, verdict)| **verdict == Verdict::Content && entry.kind != Kind::Directory)
-        .filter(|(entry, _)| {
-            fsys::stat(directory, &entry.name)
-                .is_ok_and(|stat| stat.kind == rustix::fs::FileType::Directory)
-        })
-        .map(|(entry, _)| entry.id)
-        .collect()
+        .zip(&mut verdicts.verdicts)
+        .zip(present)
+        .filter(|(_, present)| **present)
+    {
+        if *verdict != Verdict::Content || entry.kind == Kind::Directory {
+            continue;
+        }
+        let mut fail = |message: String| {
+            verdicts.failures.push((entry.id, message));
+            *verdict = Verdict::Same;
+        };
+        match apply::in_the_way(directory, &entry.name) {
+            Ok(Some(stat)) if stat.kind == rustix::fs::FileType::Directory => {}
+            Ok(_) => continue,
+            Err(error) => {
+                fail(format!("{error:#}"));
+                continue;
+            }
+        }
+        let Some(keep) = keep else {
+            if apply::holds_something(directory, &entry.name) {
+                fail(format!("{:#}", apply::not_empty()));
+            }
+            continue;
+        };
+        let Replaced { entries, deleted } = replaced.get_or_insert_with(|| Replaced {
+            entries: Vec::new(),
+            deleted: Extras::new(&Spill::default()),
+        });
+        let before = deleted.len();
+        let counted = remove::count(
+            directory.as_fd(),
+            path,
+            &entry.name,
+            keep,
+            stopped,
+            &mut |lost, is_directory| {
+                deleted.push(&manifest::join(&entry.name, lost), is_directory)
+            },
+        )?;
+        under += counted.under;
+        let mut protected = false;
+        match counted.result {
+            Ok(()) => deleted.push(&entry.name, true)?,
+            Err(error) => {
+                protected = fsys::is_protected(&error);
+                fail(error.to_string());
+            }
+        }
+        entries.push(Replacing {
+            id: entry.id,
+            deleted: deleted.len() - before,
+            protected,
+        });
+    }
+    Ok((replaced, under))
 }
 
 /// Holds the compared parts of each directory whose extras `sync` deletes,
@@ -758,19 +842,22 @@ fn replacing_directories(
 /// then gives them in order, its extras, and what goes with them, with its
 /// first, so that the decider deals with them before anything of its parts.
 /// What else is compared goes on at once.
-struct Holding {
+struct Holding<'a> {
     delete: bool,
     spill: Spill,
+    shown: &'a Shown,
     held: HashMap<Vec<u8>, HeldParts>,
 }
 
 /// A directory's parts held: its directory, as the comparison opened it,
 /// what was announced of it, which goes with its first, and its parts, but
-/// for those, in order.
+/// for those, in order; and what a dry run would delete for them, in
+/// order too, apart, as it may be more than a part takes.
 struct HeldParts {
     directory: Option<Arc<OwnedFd>>,
     announced: Option<Box<Announced>>,
     parts: Keyed,
+    deleted: Extras,
 }
 
 /// A part held, as it is kept: all a part has but its path, its directory,
@@ -782,15 +869,16 @@ struct HeldPart {
     failures: Vec<(FileId, String)>,
     unopened: Option<String>,
     present: Vec<bool>,
-    replacing: Vec<FileId>,
-    let_in: Option<u32>,
+    replacing: Vec<Replacing>,
+    let_in: bool,
 }
 
-impl Holding {
-    fn new(delete: bool, spill: Spill) -> Self {
+impl<'a> Holding<'a> {
+    fn new(delete: bool, spill: Spill, shown: &'a Shown) -> Self {
         Self {
             delete,
             spill,
+            shown,
             held: HashMap::new(),
         }
     }
@@ -808,32 +896,42 @@ impl Holding {
             return Ok(give(Event::Compared(done)));
         }
         if !done.last {
-            let parts = &mut self
+            let held = self
                 .held
                 .entry(done.path.clone())
                 .or_insert_with(|| HeldParts {
                     directory: done.directory.clone(),
                     announced: done.announced,
                     parts: Keyed::new(&self.spill),
-                })
-                .parts;
-            let number = (parts.len() as u64).to_be_bytes();
+                    deleted: Extras::new(&self.spill),
+                });
+            let mut replacing = Vec::new();
+            if let Some(replaced) = done.replaced {
+                let mut replaced = replaced.with_context(|| {
+                    format!("compare {}", self.shown.path(&done.path, true).printable())
+                })?;
+                let count = replaced.deleted.len();
+                replaced.deleted.give(count, &mut held.deleted)?;
+                replacing = replaced.entries;
+            }
+            let number = (held.parts.len() as u64).to_be_bytes();
             let part = HeldPart {
                 entries: done.entries,
                 verdicts: done.verdicts.verdicts,
                 failures: done.verdicts.failures,
                 unopened: done.verdicts.unopened,
                 present: done.present,
-                replacing: done.replacing.into_iter().collect(),
+                replacing,
                 let_in: done.let_in,
             };
-            parts.push(&number, &postcard::to_stdvec(&part)?)?;
+            held.parts.push(&number, &postcard::to_stdvec(&part)?)?;
             return Ok(true);
         }
         let Some(HeldParts {
             directory,
             mut announced,
             mut parts,
+            mut deleted,
         }) = self.held.remove(&done.path)
         else {
             return Ok(give(Event::Compared(done)));
@@ -844,10 +942,21 @@ impl Holding {
             last.extras.take(),
             std::mem::take(&mut last.unreadable),
             std::mem::take(&mut last.kept),
+            std::mem::take(&mut last.undeleted),
         ));
         while let Some((_, part)) = parts.next_record()? {
             let part: HeldPart = postcard::from_bytes(&part).context("a part held")?;
-            let (extras, unreadable, kept) = with_first.take().unwrap_or_default();
+            let (extras, unreadable, kept, undeleted) = with_first.take().unwrap_or_default();
+            let mut replaced = None;
+            if !part.replacing.is_empty() {
+                let mut theirs = Extras::new(&self.spill);
+                let count = part.replacing.iter().map(|one| one.deleted).sum();
+                deleted.give(count, &mut theirs)?;
+                replaced = Some(Ok(Replaced {
+                    entries: part.replacing,
+                    deleted: theirs,
+                }));
+            }
             let given = give(Event::Compared(Compared {
                 path: last.path.clone(),
                 entries: part.entries,
@@ -863,7 +972,8 @@ impl Holding {
                 extras,
                 unreadable,
                 kept,
-                replacing: part.replacing.into_iter().collect(),
+                undeleted,
+                replaced,
                 unnamed: last.unnamed,
                 let_in: part.let_in,
                 refused: false,
@@ -872,10 +982,11 @@ impl Holding {
                 return Ok(false);
             }
         }
-        if let Some((extras, unreadable, kept)) = with_first {
+        if let Some((extras, unreadable, kept, undeleted)) = with_first {
             last.extras = extras;
             last.unreadable = unreadable;
             last.kept = kept;
+            last.undeleted = undeleted;
         }
         Ok(give(Event::Compared(last)))
     }
@@ -1010,8 +1121,8 @@ pub(super) struct Compared {
     /// listed.
     pub(super) present: Vec<bool>,
     /// For `sync`, with the directory's last part: what the Destination has
-    /// that the Source does not; in a dry run, but for what a run would keep,
-    /// which is in `kept`.
+    /// that the Source does not; in a dry run, what of it a run would
+    /// delete.
     pub(super) extras: Option<io::Result<Extras>>,
     /// For `sync`, with the directory's last batch: the names in it, in any
     /// batch, the Source could not read, whose aliases are not deleted.
@@ -1020,16 +1131,20 @@ pub(super) struct Compared {
     /// run would keep, as what the Source could not read, under another
     /// name.
     pub(super) kept: Vec<Vec<u8>>,
-    /// In a dry run of `sync`: the entries that would replace a directory,
-    /// which a run deletes with all it holds.
-    pub(super) replacing: HashSet<FileId>,
+    /// In a dry run of `sync`, with the directory's last part: the extras a
+    /// run would not delete, and why.
+    pub(super) undeleted: Vec<((Vec<u8>, bool), io::Error)>,
+    /// In a dry run of `sync`: the entries a directory is in the way of, if
+    /// any, and what of it a run would delete; an error if that could not be
+    /// kept on disk.
+    pub(super) replaced: Option<io::Result<Replaced>>,
     /// In a run of `sync`, with the directory's last part, where it has
     /// extras: files are written in it without a name, so not under a
     /// temporary one, beside the extras deleted.
     pub(super) unnamed: bool,
-    /// Its permissions were changed to work in it, from these: they are set
-    /// again when it is finished, or given back if it is not.
-    pub(super) let_in: Option<u32>,
+    /// Its permissions were changed to work in it: they are set again when it
+    /// is finished, or given back if it is not.
+    pub(super) let_in: bool,
     /// It is the Source's root, which the comparison did not go into.
     pub(super) refused: bool,
 }
@@ -1038,6 +1153,14 @@ pub(super) struct Compared {
 mod tests {
     use super::*;
     use crate::destination::tests::entry;
+
+    /// What is in the way of a part's first entry, `first`: more of it for
+    /// each part.
+    fn in_the_way_of(first: FileId) -> Vec<(Vec<u8>, bool)> {
+        (0..=first)
+            .map(|lost| (format!("f{first:05}/{lost:05}").into_bytes(), lost % 2 == 0))
+            .collect()
+    }
 
     /// A part of `dir` as compared, of files numbered from `first`, in a
     /// directory the comparison opened if `opened`.
@@ -1060,9 +1183,17 @@ mod tests {
             extras: None,
             unreadable: Vec::new(),
             kept: Vec::new(),
-            replacing: HashSet::from([first]),
+            undeleted: Vec::new(),
+            replaced: Some(Ok(Replaced {
+                entries: vec![Replacing {
+                    id: first,
+                    deleted: in_the_way_of(first).len(),
+                    protected: false,
+                }],
+                deleted: Extras::of(in_the_way_of(first)),
+            })),
             unnamed: last,
-            let_in: (first == 1).then_some(0o700),
+            let_in: first == 1,
             refused: false,
         }
     }
@@ -1097,7 +1228,7 @@ mod tests {
             return "other".to_owned();
         };
         format!(
-            "{} {:?} last {} verdicts {:?} failures {:?} present {} replacing {:?} \
+            "{} {:?} last {} verdicts {:?} failures {:?} present {} replaced {:?} \
              unnamed {} let_in {:?} extras {:?} unreadable {:?} kept {:?} opened {} \
              announced {:?}",
             crate::printable::path(&done.path),
@@ -1109,7 +1240,7 @@ mod tests {
             done.verdicts.verdicts.len(),
             done.verdicts.failures,
             done.present.len(),
-            done.replacing,
+            done.replaced,
             done.unnamed,
             done.let_in,
             done.extras
@@ -1131,12 +1262,13 @@ mod tests {
     #[test]
     fn parts_of_a_directory_whose_extras_are_deleted_are_held_until_its_last() {
         let temp = tempfile::tempdir().unwrap();
+        let shown_as = Shown::default();
         for held in [crate::sorted::HELD, 500] {
             let spill = Spill {
                 limits: crate::sorted::Limits { held, fan_in: 4 },
                 temp: temp.path().to_owned(),
             };
-            let mut holding = Holding::new(true, spill);
+            let mut holding = Holding::new(true, spill, &shown_as);
             let mut given = Vec::new();
             for index in 0..5 {
                 let mut done = part(b"d", 1 + index * 10, 10, index == 4, true);
@@ -1167,7 +1299,9 @@ mod tests {
             assert_eq!(
                 shown[0],
                 "d [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] last false verdicts 10 failures \
-                 [(1, \"could not\")] present 10 replacing {1} unnamed true let_in Some(448) \
+                 [(1, \"could not\")] present 10 replaced \
+                 Some(Ok(Replaced { entries: [Replacing { id: 1, deleted: 2, protected: false }], \
+                 deleted: 2 extras })) unnamed true let_in true \
                  extras Some(Some(1)) unreadable [[117]] kept [[107]] opened true \
                  announced Some((0, true))",
                 "{held}"
@@ -1178,18 +1312,31 @@ mod tests {
             for later in &shown[1..4] {
                 assert!(later.contains("last false"), "{later}");
                 assert!(later.contains("extras None"), "{later}");
-                assert!(later.contains("let_in None"), "{later}");
+                assert!(later.contains("let_in false"), "{later}");
             }
             assert!(shown[4].starts_with("d [41,"), "{}", shown[4]);
             assert!(shown[4].contains("last true"), "{}", shown[4]);
             assert!(shown[4].contains("extras None"), "{}", shown[4]);
             assert!(holding.held.is_empty());
+            // What is in the way of each comes back with it.
+            for (index, event) in given.into_iter().enumerate() {
+                let Event::Compared(done) = event else {
+                    panic!("a part");
+                };
+                let mut replaced = done.replaced.unwrap().unwrap();
+                let first = 1 + index as u64 * 10;
+                assert_eq!(
+                    replaced.deleted.next_chunk(100).unwrap(),
+                    in_the_way_of(first),
+                    "{held}"
+                );
+            }
         }
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 
         // Not deleting, or a directory the comparison did not open: at once.
         for (delete, opened) in [(false, true), (true, false)] {
-            let mut holding = Holding::new(delete, Spill::default());
+            let mut holding = Holding::new(delete, Spill::default(), &shown_as);
             let mut now = 0;
             let done = Event::Compared(part(b"d", 1, 3, false, opened));
             assert!(
@@ -1213,7 +1360,8 @@ mod tests {
             limits: crate::sorted::Limits { held: 1, fan_in: 4 },
             temp: temp.path().to_owned(),
         };
-        let mut holding = Holding::new(true, spill);
+        let shown_as = Shown::default();
+        let mut holding = Holding::new(true, spill, &shown_as);
         for index in 0..4 {
             let done = Event::Compared(part(b"d", 1 + index * 10, 10, false, true));
             assert!(holding.take(done, |_| unreachable!()).unwrap());

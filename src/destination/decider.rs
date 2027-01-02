@@ -25,7 +25,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::block::{self, Shared};
 use crate::compare::{Extras, Verdict, Verdicts};
@@ -36,7 +36,7 @@ use crate::report::{Count, Listed, Shown, ShownPath, Transfer};
 
 use super::MissingParent;
 use super::apply::Warned;
-use super::receive::{Announced, Compared};
+use super::receive::{Announced, Compared, Replaced, Replacing};
 use super::rename::{RENAMING, Renamed};
 use super::write::{Batched, Job, Partial, Ready, Target};
 
@@ -329,6 +329,9 @@ pub(super) enum Event {
         entry: Entry,
         verdict: Verdict,
         warned: Warned,
+        /// In a dry run, of a file: why a run would fail it, its verdict then
+        /// that of one that could not be compared.
+        occupied: Option<String>,
     },
     /// A batch of the manifest, compared, in the manifest's order.
     Compared(Compared),
@@ -417,6 +420,15 @@ pub(super) enum Command {
         path: Vec<u8>,
         extras: Extras,
         kept: Vec<Vec<u8>>,
+    },
+    /// Report what a dry run of `sync` lists of a part, where a directory is
+    /// in the way of any of its entries: in order, each one listed, after so
+    /// many of `deleted`, the next ones, by their paths from the directory at
+    /// `path`, read back a chunk at a time.
+    ListReplaced {
+        path: Vec<u8>,
+        deleted: Extras,
+        listed: Vec<(usize, Option<Listed>)>,
     },
     /// Report a line for standard error.
     Say(String),
@@ -582,7 +594,8 @@ enum Early {
     Hash([u8; 32]),
 }
 
-/// The IDs whose bytes came, a bit each: few bytes for millions of files.
+/// The IDs whose bytes came, or never will, a bit each: few bytes for
+/// millions of files.
 /// Only an ID that had a target is inserted, so a Source gone wrong cannot
 /// make it grow beyond the manifest.
 #[derive(Default)]
@@ -618,8 +631,9 @@ struct Files {
     /// once the needs end, as from a Source that sends ahead, as a test's
     /// may.
     early: VecDeque<(FileId, Early)>,
-    /// The IDs whose bytes came: a whole file a second time, or a file in
-    /// segments after it was whole, is the Source's bug, told at once.
+    /// The IDs whose bytes came, or that the Source said it could not open:
+    /// a whole file a second time, a file in segments after it was whole, or
+    /// any of one not opened, is the Source's bug, told at once.
     arrived: Arrived,
     /// The files coming in segments, and those failed, whose segments still
     /// to come are dropped; one written is let go of.
@@ -698,9 +712,9 @@ impl Files {
     }
 }
 
-/// How many files asked for, none of whose bytes have come, the decider
-/// holds before it takes another part: as many as the Source's scan lets
-/// wait to be sent.
+/// How many files asked for, none of whose bytes have come, nor been said
+/// not to, the decider holds before it takes another part: as many as the
+/// Source's scan lets wait to be sent.
 pub(super) const ASKED_AT_ONCE: usize = 100_000;
 
 /// How many entries the parts given out, or waiting, have, before the
@@ -871,7 +885,8 @@ impl Decider {
                 entry,
                 verdict,
                 warned,
-            } => self.root(&entry, verdict, warned, commands)?,
+                occupied,
+            } => self.root(&entry, verdict, warned, occupied, commands)?,
             Event::Compared(done) => self.compared(done, commands)?,
             Event::Unlistable { path, announced } => {
                 if self.run {
@@ -897,7 +912,7 @@ impl Decider {
                 result,
                 warned,
             } => self.finished(&path, &entry, result, warned, commands)?,
-            Event::Unread(id) => self.directories.settle(id, commands),
+            Event::Unread(id) => self.unread(id, commands),
             // What comes after what waits to be asked for waits too, so that
             // what came is taken in the order it came.
             Event::Parts(parts) => {
@@ -980,10 +995,14 @@ impl Decider {
         entry: &Entry,
         verdict: Verdict,
         warned: Warned,
+        occupied: Option<String>,
         commands: &mut Vec<Command>,
     ) -> Result<()> {
         if !warned.is_empty() {
             commands.push(Command::Warn(warned));
+        }
+        if let Some(message) = occupied {
+            fail_file(entry.id, &self.root_shown, message, commands);
         }
         if self.run {
             if entry.kind == Kind::Directory {
@@ -1043,16 +1062,18 @@ impl Decider {
             let directory = done.directory.clone();
             let unreadable = std::mem::take(&mut done.unreadable);
             let kept = std::mem::take(&mut done.kept);
+            let undeleted = std::mem::take(&mut done.undeleted);
+            tell_deleted(&self.shown, &path, undeleted, commands)?;
             self.extras(path.clone(), directory, extras, unreadable, kept, commands)?;
         }
-        if self.run && done.let_in.is_some() {
+        if self.run && done.let_in {
             self.directories.mark_to_finish(&path);
         }
         if self.run {
             self.take_part(done, unnamed, commands)?;
         } else {
             let range = range(&done.entries);
-            list(done, &self.shown, commands);
+            list(done, &self.shown, commands)?;
             self.compared_range(range, commands);
         }
         // Its own are announced: it may be done once they are.
@@ -1531,6 +1552,18 @@ impl Decider {
         let target = Target { entry, ..target };
         let shown = self.shown_of(&target);
         Ok(Some((target, shown, hash)))
+    }
+
+    /// The Source could not open a needed file, or it had vanished: none of
+    /// its bytes come, so it is let go of, as one whose bytes came is, and is
+    /// no longer one of the files asked for that [`ASKED_AT_ONCE`] bounds;
+    /// and its directory has one fewer to wait for. One not waited for, or
+    /// some of whose bytes came, is nothing.
+    fn unread(&mut self, id: FileId, commands: &mut Vec<Command>) {
+        if self.files.targets.remove(&id).is_some() {
+            self.files.arrived.insert(id);
+            self.directories.settle(id, commands);
+        }
     }
 
     /// How the needed file going to `target` is shown: the root, a file, by
@@ -2063,14 +2096,14 @@ fn count(count: Count, amount: u64, commands: &mut Vec<Command>) {
 }
 
 /// Lists what a compared part would change, in a dry run, tells what could
-/// not be compared, and asks for what it needs; its directory's extras are
-/// dealt with apart, by [`Decider::extras`].
-fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) {
+/// not be compared, or would fail, and asks for what it needs; its
+/// directory's extras are dealt with apart, by [`Decider::extras`].
+fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) -> Result<()> {
     let Compared {
         path,
         entries,
         verdicts,
-        replacing,
+        replaced,
         ..
     } = done;
     let Verdicts {
@@ -2078,22 +2111,44 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) {
         failures: uncompared,
         unopened,
     } = verdicts;
+    let replaced = replaced
+        .transpose()
+        .with_context(|| format!("compare {}", shown.path(&path, true).printable()))?;
+    let (replacing, deleted) = match replaced {
+        Some(Replaced { entries, deleted }) => (entries, Some(deleted)),
+        None => (Vec::new(), None),
+    };
     let mut listed = Vec::new();
+    let mut replacing = replacing.into_iter().peekable();
     for (entry, verdict) in entries.iter().zip(&verdicts) {
-        if !verdict.is_listed() {
-            continue;
-        }
-        let child = manifest::join(&path, &entry.name);
+        let child = || manifest::join(&path, &entry.name);
         // In `sync`, a directory something else replaces is deleted, with
-        // all it holds: said so, as a run would do.
-        if replacing.contains(&entry.id) {
-            listed.push(Listed::to_delete(shown.path(&child, true).into_bytes()));
+        // all it holds, or what of it does not stay: said so, as a run would
+        // do.
+        let mut before = 0;
+        if let Some(Replacing {
+            deleted, protected, ..
+        }) = replacing.next_if(|replaced| replaced.id == entry.id)
+        {
+            if protected {
+                bail!(will_not_delete(
+                    shown,
+                    &child(),
+                    &io::Error::other(crate::fsys::Protected).into()
+                ));
+            }
+            before = deleted;
         }
-        listed.push(Listed::to_copy(
-            shown
-                .path(&child, entry.kind == Kind::Directory)
-                .into_bytes(),
-        ));
+        let itself = verdict.is_listed().then(|| {
+            Listed::to_copy(
+                shown
+                    .path(&child(), entry.kind == Kind::Directory)
+                    .into_bytes(),
+            )
+        });
+        if before > 0 || itself.is_some() {
+            listed.push((before, itself));
+        }
     }
     let failed = tell_uncompared(
         shown,
@@ -2103,10 +2158,22 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) {
         unopened.as_deref(),
         commands,
     );
-    if !listed.is_empty() {
-        commands.push(Command::Listed(listed));
+    match deleted {
+        Some(deleted) => commands.push(Command::ListReplaced {
+            path,
+            deleted,
+            listed,
+        }),
+        None if listed.is_empty() => {}
+        None => commands.push(Command::Listed(
+            listed
+                .into_iter()
+                .filter_map(|(_, itself)| itself)
+                .collect(),
+        )),
     }
     ask_for(&entries, &verdicts, &failed, commands);
+    Ok(())
 }
 
 /// A file failed, as `shown`: counted, reported, and the Source told.
@@ -2193,7 +2260,8 @@ pub(super) fn said_kept(shown: &Shown, path: &[u8], kept: &[Vec<u8>]) -> Vec<Str
 /// Tells what became of the extras of the directory at `directory` that
 /// could not be deleted, each with why: one on another filesystem is warned
 /// of, one that cannot be deleted fails alone, but one to protect, or a
-/// drive full or read-only, stops the transfer.
+/// drive full or read-only, stops the transfer. One with no name is all of
+/// them.
 pub(super) fn tell_deleted(
     shown: &Shown,
     directory: &[u8],
@@ -2201,7 +2269,10 @@ pub(super) fn tell_deleted(
     commands: &mut Vec<Command>,
 ) -> Result<()> {
     for ((name, is_directory), error) in failures {
-        let path = manifest::join(directory, &name);
+        let (path, what) = match name.is_empty() {
+            true => (directory.to_vec(), "delete in"),
+            false => (manifest::join(directory, &name), "delete"),
+        };
         let named = || shown.path(&path, is_directory).printable();
         match errors::io_means(&error, Met::Deleting) {
             // What else it held is deleted; it stays, as rsync's `-x` keeps
@@ -2212,9 +2283,9 @@ pub(super) fn tell_deleted(
             ))),
             Means::Protected => bail!("will not delete {}: {error}", named()),
             // Nothing more could be deleted.
-            Means::Stops => bail!("cannot delete {}: {error}", named()),
+            Means::Stops => bail!("cannot {what} {}: {error}", named()),
             _ => {
-                let said = format!("cannot delete {}: {error}", named());
+                let said = format!("cannot {what} {}: {error}", named());
                 commands.push(Command::Fail {
                     said: Some(said),
                     result: Answer::NotDeleted {
@@ -2325,11 +2396,7 @@ fn what_failed(
         } = unmade;
         let means = errors::means(error, Met::Elsewhere);
         if !directory && means == Means::Protected {
-            bail!(
-                "will not delete {} to make {}: {error:#}",
-                shown.path(path, true).printable(),
-                shown.path(path, false).printable(),
-            );
+            bail!(will_not_delete(shown, path, error));
         }
         if means == Means::Stops {
             bail!(cannot_copy(shown, path, *directory, error));
@@ -2353,6 +2420,16 @@ fn why_failed(shown: &ShownPath, error: anyhow::Error) -> Result<String> {
         Means::Stops => Err(error.context(format!("write {shown}"))),
         _ => Ok(format!("{error:#}")),
     }
+}
+
+/// Why the transfer stops, as the directory in the way of what belongs at
+/// `path` is to be protected.
+fn will_not_delete(shown: &Shown, path: &[u8], error: &anyhow::Error) -> String {
+    format!(
+        "will not delete {} to make {}: {error:#}",
+        shown.path(path, true).printable(),
+        shown.path(path, false).printable(),
+    )
 }
 
 /// Why the transfer stops, as `path` could not be copied.
@@ -2426,9 +2503,10 @@ mod tests {
             extras: None,
             unreadable: Vec::new(),
             kept: Vec::new(),
-            replacing: HashSet::new(),
+            undeleted: Vec::new(),
+            replaced: None,
             unnamed: false,
-            let_in: None,
+            let_in: false,
             refused: false,
         }
     }
@@ -2492,6 +2570,88 @@ mod tests {
         assert!(!decider.takes_parts());
         on(&mut decider, made(0));
         assert!(decider.takes_parts());
+    }
+
+    /// Files the Source could not open are no longer among those asked for
+    /// that have not come, which hold the next part back: once they all are
+    /// said so, it is taken, however many there are. Their directory is
+    /// finished without them, and nothing is held of them at the end.
+    #[test]
+    fn files_the_source_could_not_open_do_not_hold_the_next_part_back() {
+        let mut decider = run_decider();
+        decider.on(Event::Root {
+            entry: directory(0, b""),
+            verdict: Verdict::Content,
+            warned: Vec::new(),
+            occupied: None,
+        });
+        let many = ASKED_AT_ONCE as FileId;
+        let entries: Vec<Entry> = (1..=many)
+            .map(|id| entry(id, format!("f{id:06}").as_bytes(), Kind::File, 1))
+            .collect();
+        let verdicts = vec![Verdict::Content; entries.len()];
+        decider.on(Event::Compared(compared(b"", entries, verdicts, false)));
+        decider.on(made(0));
+        assert!(!decider.takes_parts());
+        for id in 1..=many {
+            assert!(on(&mut decider, Event::Unread(id)).is_empty());
+        }
+        assert!(decider.takes_parts(), "{:?}", decider.held());
+        let last = compared(
+            b"",
+            vec![entry(many + 1, b"z", Kind::File, 1)],
+            vec![Verdict::Content],
+            true,
+        );
+        decider.on(Event::Compared(last));
+        decider.on(made(1));
+        decider.on(Event::Ended);
+        assert_eq!(
+            on(&mut decider, Event::Unread(many + 1)),
+            ["finish "],
+            "its directory waits for no other"
+        );
+        // None is failed again, as never sent.
+        assert!(on(&mut decider, Event::DataEnd(0)).is_empty());
+        decider.on(finished(b"", 0));
+        assert!(decider.is_finished());
+        assert!(decider.held().is_empty());
+    }
+
+    /// Bytes, or the hash, of a file the Source said it could not open are
+    /// refused at once, as what comes twice is, before the needs end too:
+    /// not kept as of a file still to be asked for, for what comes after to
+    /// wait behind.
+    #[test]
+    fn what_comes_of_a_file_said_not_opened_is_refused() {
+        let hash = || {
+            Event::Hash(FileHash {
+                file: 1,
+                hash: [0; 32],
+            })
+        };
+        for (event, why) in [
+            (
+                Event::Parts(vec![whole(1, 3)]),
+                "stop: the Source sent ID 1 twice",
+            ),
+            (
+                Event::Parts(vec![segment(1, 0, block::SEGMENT + 1, 1)]),
+                "stop: the Source sent ID 1 twice",
+            ),
+            (hash(), "stop: the Source sent the hash of unneeded ID 1"),
+        ] {
+            let mut decider = run_decider();
+            let part = compared(
+                b"",
+                vec![entry(1, b"f", Kind::File, 3)],
+                vec![Verdict::Content],
+                false,
+            );
+            decider.on(Event::Compared(part));
+            decider.on(Event::Unread(1));
+            assert_eq!(on(&mut decider, event), [why]);
+        }
     }
 
     /// A directory finished, as the finishers say.
@@ -2609,6 +2769,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let entries = sizes
@@ -2664,6 +2825,22 @@ mod tests {
                         .collect();
                     format!("listed {}", listed.join(" "))
                 }
+                Command::ListReplaced {
+                    path,
+                    deleted,
+                    listed,
+                } => {
+                    let of = listed.iter().map(|(before, _)| before).sum::<usize>();
+                    assert_eq!(of, deleted.len(), "each is of an entry");
+                    let listed = listed.iter().map(|(before, entry)| {
+                        let entry = entry
+                            .as_ref()
+                            .map(|entry| format!(" +{}", shown(&entry.path)));
+                        let before = (*before > 0).then(|| format!(" -{before}"));
+                        before.unwrap_or_default() + &entry.unwrap_or_default()
+                    });
+                    format!("listed of {:?}{}", shown(path), listed.collect::<String>())
+                }
                 Command::Say(line) => format!("say {line}"),
                 Command::Fail { said, result } => match said {
                     Some(said) => format!("fail {result:?}, said {said}"),
@@ -2697,6 +2874,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         assert_eq!(
             on(&mut decider, root),
@@ -2790,6 +2968,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Same,
             warned: Vec::new(),
+            occupied: None,
         };
         assert_eq!(
             on(&mut decider, root),
@@ -2885,6 +3064,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         assert_eq!(
             on(&mut decider, root),
@@ -2911,12 +3091,19 @@ mod tests {
             (b"y".to_vec(), true),
         ])));
         part.kept = vec![b"K".to_vec()];
-        part.replacing = HashSet::from([1]);
+        part.replaced = Some(Ok(Replaced {
+            entries: vec![Replacing {
+                id: 1,
+                deleted: 1,
+                protected: false,
+            }],
+            deleted: Extras::of(vec![(b"f".to_vec(), true)]),
+        }));
         assert_eq!(
             on(&mut decider, Event::Compared(part)),
             [
                 "list 2 extras of \"\", keeping [\"K\"]",
-                "listed -f/ +f +d/",
+                "listed of \"\" -1 +f +d/",
                 "count Needed 1",
                 "count ToSend 4",
                 "Files([1, 2])",
@@ -2937,6 +3124,7 @@ mod tests {
             entry: entry(0, b"", Kind::File, 9),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         assert_eq!(
             on(&mut decider, root),
@@ -3034,6 +3222,7 @@ mod tests {
             entry: entry(0, b"", Kind::File, size),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         assert_eq!(on(&mut decider, Event::Ended), ["End"]);
@@ -3182,6 +3371,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         assert!(on(&mut decider, Event::Parts(vec![whole(5, 1)])).is_empty());
@@ -3278,6 +3468,7 @@ mod tests {
                 entry: directory(0, b""),
                 verdict: Verdict::Content,
                 warned: Vec::new(),
+                occupied: None,
             };
             decider.on(root);
             decider
@@ -3444,6 +3635,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         // Before its part is compared.
@@ -3470,6 +3662,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Same,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let entries = sizes
@@ -3526,6 +3719,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Same,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let mut part = compared(
@@ -3593,6 +3787,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Same,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let mut part = compared(
@@ -3633,6 +3828,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let part = compared(b"", vec![directory(1, b"d")], vec![Verdict::Content], true);
@@ -3761,6 +3957,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         let commands = timed(&mut decider, &mut took, root);
         answer(&mut decider, &mut took, commands);
@@ -3822,6 +4019,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let part = compared(b"", vec![directory(1, b"d")], vec![Verdict::Content], true);

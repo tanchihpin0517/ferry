@@ -32,6 +32,16 @@ pub fn open_directory(parent: impl AsFd, name: &[u8]) -> io::Result<OwnedFd> {
     )?)
 }
 
+/// Opens the directory at `path` under `root`, a name at a time, refusing
+/// any symlink on the way.
+pub fn open_under(root: impl AsFd, path: &[u8]) -> io::Result<OwnedFd> {
+    let mut names = path.split(|&byte| byte == b'/');
+    let first = names.next().unwrap_or_default();
+    names.try_fold(open_directory(root, first)?, |directory, name| {
+        open_directory(directory, name)
+    })
+}
+
 /// Opens a transfer's root directory. The root path itself may be a symlink,
 /// as the user named it; nothing below it may.
 pub fn open_root(path: &OsStr) -> io::Result<OwnedFd> {
@@ -89,7 +99,8 @@ pub fn open_root_to_work_in(path: &OsStr) -> io::Result<(OwnedFd, Option<u32>)> 
     Ok((directory, let_in))
 }
 
-fn is_denied(error: &io::Error) -> bool {
+/// Whether `error` is that permissions refuse it.
+pub(crate) fn is_denied(error: &io::Error) -> bool {
     rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::ACCESS)
 }
 
@@ -256,6 +267,7 @@ pub fn open_path_from(root: &std::path::Path, path: &[u8]) -> io::Result<OwnedFd
 /// on Linux, mounting what an automounter would mount there: a scan of an
 /// autofs `/home` mounts no one's home it does not go into.
 pub fn stat(directory: impl AsFd, name: &[u8]) -> io::Result<Meta> {
+    crate::inject::stat_fails(name)?;
     Ok(Meta::of(&rustix::fs::statat(
         directory,
         OsStr::from_bytes(name),
@@ -527,6 +539,9 @@ pub struct Excluded {
 
 impl std::fmt::Display for Excluded {
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.path.is_empty() {
+            return formatter.write_str("it is left out by the rules, and kept");
+        }
         write!(
             formatter,
             "{} in it is left out by the rules, and kept",

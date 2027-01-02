@@ -29,7 +29,7 @@ ferry update [--check | --version VERSION]
 
 `copy` 複製的內容與 `rsync -a` 相同：一般檔案、目錄、符號連結、FIFO、socket 與裝置，連同它們的權限（包括 setuid、setgid 與 sticky）、精確到奈秒的 mtime，以及擁有者。`sync` 做同樣的事，接著再從 DESTINATION 刪除 SOURCE 沒有的一切。
 
-每個檔案都先寫在看不到的地方，以來源的 BLAKE3 雜湊檢查，然後才取得它的名稱，因此位於最終名稱的檔案一定是完整的：在 Linux 上，檔案系統支援時，它在那之前沒有名稱；其他情況，例如 macOS 或 NFS，它寫到旁邊的暫存名稱，再重新命名就位。在應該是目錄或檔案的地方，若是符號連結、檔案或空目錄，會被取代。在應該是檔案的地方，若是有內容的目錄，`copy` 不會動它：該檔案失敗，其餘照常複製。`sync` 則會移除該目錄，連同其中的一切，dry run 會把它列為 `deleting name/`。
+每個檔案都先寫在看不到的地方，以來源的 BLAKE3 雜湊檢查，然後才取得它的名稱，因此位於最終名稱的檔案一定是完整的：在 Linux 上，檔案系統支援時，它在那之前沒有名稱；其他情況，例如 macOS 或 NFS，它寫到旁邊的暫存名稱，再重新命名就位。在應該是目錄或檔案的地方，若是符號連結、檔案或空目錄，會被取代。在應該是檔案的地方，若是有內容的目錄，`copy` 不會動它：該檔案失敗，其餘照常複製，dry run 也這麼說。`sync` 則會移除該目錄，連同其中的一切，dry run 會把它列為 `deleting name/`。
 
 SOURCE 與 DESTINATION 本身會在任何變動之前先檢查。`sync` 只能從目錄到目錄，或到尚不存在的 DESTINATION；SOURCE 是檔案時會被拒絕，並提示改用 `copy`；沒有結尾斜線的符號連結也會被拒絕，並提示加上斜線；rsync 則會把兩者複製進 DESTINATION，什麼都不刪。`copy` 拒絕把目錄複製到目錄以外的東西上；把檔案複製到目錄上，或以 `/` 結尾的 DESTINATION 上時，與 rsync 相同，會把它放進目錄裡，成為 `DESTINATION/NAME`。
 
@@ -37,7 +37,7 @@ SOURCE 與 DESTINATION 不可重疊。DESTINATION 若就是 SOURCE、在 SOURCE 
 
 `sync` 在刪除 `/`、某個家目錄，或包含家目錄的目錄（例如 `/home`，或單獨的 `host:`，也就是 `host` 上的家目錄）裡的東西之前，會先詢問：這些很容易打錯，而在那裡 sync 會刪掉 SOURCE 沒有的一切。沒有終端機可以詢問時，除非給了 `--allow-dangerous-destination`，否則拒絕；`--yes` 不算同意。dry run 只警告。`copy` 不刪除任何東西，所以不會詢問。mount point（例如 `/mnt/backup`）也不會詢問。詢問看的是 `sync` 刪除的地方：`ferry sync data/ ~` 會詢問，只刪 `~/data` 裡東西的 `ferry sync data ~` 不會。
 
-`sync` 邊走邊刪，一次一個目錄，比較完一個目錄就刪除它多出來的項目，與 rsync 的預設相同。SOURCE 列得出、但讀不到的項目仍在它的清單中，標記為無法讀取：DESTINATION 中同名的項目保持原樣，既不覆寫也不刪除，並回報該路徑。SOURCE 無法列出的目錄沒有任何清單，因此其中也什麼都不刪。
+`sync` 邊走邊刪，一次一個目錄，比較完一個目錄就刪除它多出來的項目，與 rsync 的預設相同。SOURCE 列得出、但讀不到的項目仍在它的清單中，標記為無法讀取：DESTINATION 中同名的項目保持原樣，既不覆寫也不刪除，並回報該路徑。SOURCE 無法列出的目錄沒有任何清單，因此其中也什麼都不刪。DESTINATION 中 Ferry 無法查看的東西，例如網路檔案系統一時失敗，因而無法確定規則或 `-x` 是否要保留它時，也不刪：它連同裝著它的目錄留下，並回報，結束狀態 23。
 
 中途停止的傳輸可能讓 DESTINATION 比原本少：已經刪除的，還沒有東西取代，例如檔案從一個較早比較的目錄搬到一個較晚比較的目錄。SOURCE 永遠不會被更動；再執行一次 `sync` 就會補齊。
 
@@ -62,7 +62,20 @@ ferry: 1 entry could not be copied
 
 Ferry 不對寫入的東西 `fsync`，與 rsync 沒給 `--fsync` 時相同：系統自己決定何時寫到儲存媒體，Linux 預設約在半分鐘內。傳輸後不久斷電或系統當機，可能遺失它寫的東西：有名稱的檔案可能是空的，或只有部分內容，被它取代的舊檔也已不在。Ferry 自己結束，不論怎麼結束，都不會這樣遺失：它寫的東西在系統的快取裡。NFS 上關檔時會等 server 存好，關檔失敗的檔案就算失敗，例如 server 的磁碟滿了，與 rsync 相同；之後寫回時才遇到的錯誤，例如磁碟故障，不會被看到，檔案照樣算複製成功。若傳輸後立刻斷電也不能遺失，傳輸完在 Destination 的機器上執行 `sync`：在 Linux 上，它會等到一切都寫到儲存媒體。`--fsync` 還沒實作，給了會被拒絕。
 
-收到 Ctrl-C，或 `SIGTERM`、`SIGHUP` 時，Ferry 會停下：每個 server，不論在本機或在每個 host 上，都被告知停下、移除未完成檔案的暫存檔，然後結束；Ferry 等它們，等超過一秒就說出還在等什麼，以及它們從外面看起來怎樣；3 秒內的第二次 Ctrl-C 立刻停下，之後的則再說一次在等什麼。接著 Ferry 為了撐住每條 SSH connection 而啟動的 `ssh` 也會結束；傳輸失敗時也一樣，例如 Source 失敗或 connection 中斷。Ferry 被 `SIGKILL` 終止時，server 照樣發現 Ferry 不在了而停下、收拾：在本機立刻，在 host 上則在它的連線結束時，或沉默 30 秒之後；只有撐住連線的 `ssh` 會留著。沒有名稱寫入的檔案，即使 Ferry 被終止，也不會留下任何東西。已經就位的檔案是完整的，因此下次執行只傳送缺少的部分。被暫停的 server，例如被 Ctrl-Z 或 `SIGSTOP`，會被說出來並等它。
+收到 Ctrl-C，或 `SIGTERM`、`SIGHUP` 時，Ferry 會停下：每個 server，不論在本機或在每個 host 上，都被告知停下、移除未完成檔案的暫存檔、把為了在裡面作業而改成可寫入的目錄（擁有者原本不能寫入的）設回原本的權限，然後結束；Ferry 等它們，等超過一秒就說出還在等什麼，以及它們從外面看起來怎樣；3 秒內的第二次 Ctrl-C 立刻停下，之後的則再說一次在等什麼。接著 Ferry 為了撐住每條 SSH connection 而啟動的 `ssh` 也會結束；傳輸失敗時也一樣，例如 Source 失敗或 connection 中斷。Ferry 被 `SIGKILL` 終止時，server 照樣發現 Ferry 不在了而停下、收拾：在本機立刻，在 host 上則在它的連線結束時，或沉默 30 秒之後；只有撐住連線的 `ssh` 會留著。已經就位的檔案是完整的，因此下次執行只傳送缺少的部分。被暫停的 server，例如被 Ctrl-Z 或 `SIGSTOP`，會被說出來並等它。
+
+只有 DESTINATION 那一側的 server 本身被直接殺掉、來不及收拾時，才可能留下東西：被 `SIGKILL` 終止（例如系統記憶體不足時）、機器當掉，或在第一次 Ctrl-C 的 3 秒內按了第二次。還沒有名稱、正在寫的檔案會跟著消失。可能留下的是暫存檔，在它要成為的檔案旁邊，名稱是 `.NAME.ferry-` 加 16 個十六進位數字，名稱太長時則是 `.ferry-` 加那些數字：
+
+- 在 Linux 上，檔案寫入時沒有名稱的地方，只有在取代既有的東西、或建立符號連結與特殊檔的那一刻才會：它在重新命名之前短暫用著暫存名稱，內容是完整的，它要取代的那個也是完整的，除非機器當掉時還有東西沒寫到儲存裝置上；
+- 在以暫存名稱寫入的地方，例如 macOS 或 NFS，每個正在寫的檔案都會，而且只有一部分。
+
+下一次 `sync` 會刪掉它們，如同 SOURCE 沒有的任何東西，除非有規則排除它們。`copy` 不刪任何東西，會留著它們：它分不出那是不是另一個正在那裡執行的 Ferry 的。要自己清掉，先確定沒有 Ferry 正在寫入 DESTINATION，列出它們、看過清單，再在同一個指令最後加上 `-delete` 執行：
+
+```sh
+find DESTINATION -name '.*ferry-????????????????'
+```
+
+Ferry 為了在裡面作業而改成可寫入的目錄，也可能就那樣留著；下一次進到那個目錄的執行會給它 SOURCE 的權限。
 
 沒有權限就無法建立的 socket 與裝置會被略過，並警告一次，附上數量與幾個路徑：
 
@@ -130,7 +143,7 @@ SOURCE 是目錄、檔案或符號連結。它與什麼比較，看它放到哪�
 - **規則檔**，`-` 表示標準輸入，一行一條：以 `#` 或 `;` 開頭的行是註解，空行忽略，換行前的 CR 去掉，空白照留。
 - **dry run 列出的路徑**與規則從同一個根算起：前面加上 `/`，如 `/data/sub/stale/`，就只比對那一個項目；照原樣用，因為中間有 `/`，任何深度同樣的路徑也會比對到。`-0` 的列表每行以 `+ ` 或 `- ` 開頭，當成規則讀時意思不同：列表裡的 `-` 是實際執行會刪的東西。
 
-`sync` 不刪任何被規則排除的東西：DESTINATION 上比對到的東西留下，裝著這種東西的目錄也留下，它裡面其他的東西照刪，並發出警告；DESTINATION 上有這種目錄、SOURCE 在同一個位置是檔案時，該檔案失敗。`--delete-excluded` 全部照刪，與 rsync 相同；`copy` 不刪東西，會拒絕它。dry run 不列出被排除的東西，計數照實際執行會刪的算。
+`sync` 不刪任何被規則排除的東西：DESTINATION 上比對到的東西留下，裝著這種東西的目錄也留下，它裡面其他的東西照刪，並發出警告；DESTINATION 上有這種目錄、SOURCE 在同一個位置是檔案時，該檔案失敗。`--delete-excluded` 全部照刪，與 rsync 相同；`copy` 不刪東西，會拒絕它。dry run 照實際執行時那樣警告與失敗，不列出被排除的東西，也不列出會留下的目錄，而是列出它裡面會刪掉的，計數照實際執行會刪的算。
 
 在任何事情發生之前就拒絕，結束狀態 2：任何路徑都比對不到的 pattern，也就是有一段是空的、`.` 或 `..`，如 `./build` 或 `a//b`，rsync 收下這種 pattern，什麼都比對不到，於是它本來要保護、不讓 `sync` 刪的東西就被刪了；以及 `!`，在 rsync 中是清除前面的規則，還沒有做。讀不到的規則檔讓傳輸失敗，結束狀態 1。
 
@@ -154,7 +167,7 @@ rsync 的 `--filter`、它的 merge 檔與 `-F` 的 `.rsync-filter`，以及 `-C
 | `--fsync` | 還沒實作：會被拒絕，結束狀態 2。Ferry 不對寫入的東西 `fsync`，見[概要](#概要) |
 | `--no-fsync` | 沒有作用，因為本來就不 fsync：仍然接受，讓為 Ferry 0.16 以前寫的命令列照樣能跑（那時不給它就會 fsync）。rsync 沒有這個選項 |
 | `--numeric-ids` | 保留擁有者的數字使用者與群組 ID，而不依名稱對應。與 rsync 的同名選項相同 |
-| `-x`, `--one-file-system` | 停留在每個根目錄所在的檔案系統上。掃描不進入另一個檔案系統上的目錄（mount point）：mount point 本身以目錄複製，但不複製其中的內容，Destination 在其中已有的東西保持原樣。`sync` 不刪除 Destination 根目錄以外的檔案系統上的任何東西，也不刪除這種目錄本身；包含這種目錄的目錄會連同它一起保留，其中其他的東西照常刪除，並發出警告。dry run 仍會把這個目錄列為要刪除。不加 `-x` 時，掃描與刪除都會進入 mount point，與 rsync 相同。與 rsync 只給一次的 `-x` 相同。rsync 的 `-xx` 連 mount point 本身也不送，因此 `sync` 會刪除 Destination 中同名的東西；這個沒有做，`-x` 給兩次會被拒絕 |
+| `-x`, `--one-file-system` | 停留在每個根目錄所在的檔案系統上。掃描不進入另一個檔案系統上的目錄（mount point）：mount point 本身以目錄複製，但不複製其中的內容，Destination 在其中已有的東西保持原樣。`sync` 不刪除 Destination 根目錄以外的檔案系統上的任何東西，也不刪除這種目錄本身；包含這種目錄的目錄會連同它一起保留，其中其他的東西照常刪除，並發出警告，dry run 也一樣警告。不加 `-x` 時，掃描與刪除都會進入 mount point，與 rsync 相同。與 rsync 只給一次的 `-x` 相同。rsync 的 `-xx` 連 mount point 本身也不送，因此 `sync` 會刪除 Destination 中同名的東西；這個沒有做，`-x` 給兩次會被拒絕 |
 | `--modify-window SECONDS` | 把相差不超過 `SECONDS` 的 mtime 視為相同。預設的 `0` 比較整秒；`2` 適用於 FAT；`-1` 連奈秒也比較；不接受其他負數。與 rsync 的同名選項相同 |
 | `-y`, `--yes` | 不經詢問直接同意在 host 上安裝 Ferry |
 | `--exclude PATTERN` | 排除 PATTERN 比對到的東西：不複製，`sync` 也不刪除。每個 `--exclude`、`--include`、`--exclude-from` 與 `--include-from` 都是一條或多條規則，照給的順序比對；見[不傳的東西](#不傳的東西) |
@@ -202,7 +215,9 @@ deleting old.txt
 deleting sub/stale/
 ```
 
-將刪除的目錄只列出目錄本身，不列它裡面的東西，但摘要會把裡面的全部算進去：為了計數，dry run 會走進實際執行時要刪除的每個目錄，與 rsync 的 dry run 相同，目錄樹很大時會花一些時間。dry run 讀不到的目錄算作一個，因為只有實際執行時才會讓擁有者進去。
+將刪除的目錄只列出目錄本身，不列它裡面的東西，但摘要會把裡面的全部算進去：為了計數，dry run 會走進實際執行時要刪除的每個目錄，與 rsync 的 dry run 相同，目錄樹很大時會花一些時間。目錄會留下時，例如裡面有規則排除的東西，或加了 `-x` 時有另一個檔案系統，dry run 照實際執行時那樣說明，改列出它裡面會刪掉的東西：`deleting old/gone.txt`。dry run 讀不到的目錄算作一個，並當成會刪掉，因為只有實際執行時才會讓擁有者進去。
+
+結束狀態就是實際執行時的結束狀態，只要不改動任何東西就能知道：會失敗的項目，例如位置上有個會留下的目錄的檔案，會說明而不列出，dry run 以 23 結束。只有實際去做才會發現的，例如權限被拒絕、磁碟已滿，或沒有加 `-x` 時，要刪除或取代的地方有個系統不放手的 mount point，它不會說，與 rsync 的 dry run 相同；擋在檔案位置上、裡面有東西的 mount point，`copy` 的 dry run 說它不是空的，實際執行時則說它正在使用中。另外，列出一個會留下的目錄裡會刪掉的東西，可能要用到暫存檔，實際執行時則邊走邊刪，不需要：名稱超過 64 MiB 時放在 `TMPDIR`，不能用時 dry run 就停下，以 1 結束。
 
 未變動的目錄樹什麼都不印。
 
@@ -300,12 +315,12 @@ Ferry 執行系統的 `ssh`，因此 `~/.ssh/config` 中的一切都適用：別
 
 1. 它經由 SSH 探測 host 的 machine ID、作業系統、架構、已安裝的 build、`cargo`，以及能用什麼下載並核對 release：`curl` 或 `wget`，`sha256sum` 或 `shasum`。這次執行的每個 host 都先探測，需要安裝的都先詢問，再安裝，然後才啟動任何 server。
 2. 在從未安裝過 Ferry 的 host 上，它會先詢問。沒有終端機可詢問時，除非指定 `--yes`，否則拒絕。已經有其他 build 的 host 不會再詢問。
-3. release build 由 host 自己下載：從 GitHub Releases 以 `curl` 或 `wget` 下載自己版本、符合 host 平台的執行檔，並以該 release 的 `SHA256SUMS` 為它列的 SHA-256 核對；`SHA256SUMS` 由 client 抓來，保存在 `~/.ferry/releases/<version>/`。host 下載不了、或沒辦法核對時，改由 client 自己下載執行檔，以同一份清單檢查，保存在那裡，再經由 SSH 上傳，所以 host 既不需要網路連線，也不需要工具鏈。release 支援 x86_64 與 aarch64 上的 Linux 與 macOS；其他 host 請使用 `--remote-ferry`。host 只在下載或上傳的檔案 SHA-256 相符（上傳的還要大小相符）、而且能在那裡執行時才安裝它：被截斷的不會安裝任何東西，下次執行會重新安裝。
+3. release build 由 host 自己下載：從 GitHub Releases 以 `curl` 或 `wget` 下載自己版本、符合 host 平台的執行檔，並以該 release 的 `SHA256SUMS` 為它列的 SHA-256 核對；`SHA256SUMS` 由 client 抓來，保存在 `~/.ferry/releases/<version>/`。host 下載不了、沒辦法核對，或 20 秒什麼都沒來時，改由 client 自己下載執行檔，以同一份清單檢查，保存在那裡，再經由 SSH 上傳，所以 host 既不需要網路連線，也不需要工具鏈。release 支援 x86_64 與 aarch64 上的 Linux 與 macOS；其他 host 請使用 `--remote-ferry`。host 只在下載或上傳的檔案 SHA-256 相符（上傳的還要大小相符）、而且能在那裡執行時才安裝它：被截斷的不會安裝任何東西，下次執行會重新安裝。
 4. dev build 會上傳其原始碼，並在 host 上以 host 的 `cargo` 建置，因此 host 需要 Rust 工具鏈。建置輸出會即時顯示。若 client 的原始碼在建置之後已有變動，client 會拒絕：請重新建置，再執行一次。host 建出的執行檔必須就是 client 的 build 才會安裝。同一個 host 上的兩個 dev 安裝會依序建置。
 
 只有來自 GitHub release 的執行檔才是 release build。從原始碼建置的，即使用的是 `cargo install` 或 `--release`，也是 dev build。
 
-host 保留最近使用的三個 build。使用或安裝一個 build 時，會移除其餘的，但最近一小時內用過的不會移除。host 上若沒有能判斷使用時間的 `find`，就只保留三個，其餘都移除。
+host 保留最近使用的三個 build。使用或安裝一個 build 時，會移除其餘的，但最近一小時內用過的、或還在用的（例如 `--watch`）不會移除。host 上若沒有能判斷使用時間的 `find`，就只保留三個，其餘都移除。
 
 Ferry 絕不改動 host 的 `PATH`，也絕不執行在那裡找到的 `ferry`。
 
@@ -314,7 +329,9 @@ Ferry 絕不改動 host 的 `PATH`，也絕不執行在那裡找到的 `ferry`�
 每個 host 都經由一條 SSH connection 連線，它在那裡執行任何東西之前最先開啟，而且只登入。密碼或 OTP 在那時詢問，絕不在傳輸期間詢問。
 
 - **每個 host 登入一次。** 若你的 SSH 設定為該 host 設定了 `ControlMaster`（如 `ssh -G` 所示），SSH connection 就是你自己的，否則是 Ferry 自己的。無論哪一種，之後對該 host 的 `ssh`，不論來自同一次執行，或接下來十分鐘內的執行，都會重複使用它，而不必再次登入。登入先嘗試不詢問，這在使用金鑰時可行，否則在終端機中詢問。沒有終端機時，或登入失敗時，執行會在複製任何東西之前停止，並說明原因，原因照 `ssh` 所說：只有 `ssh` 被拒絕登入時才說需要登入，其他情況例如找不到 host，就照實說明。
-- **一個 session。** host 上每個 session 都要跑你的登入 shell 與它的啟動檔，可能要好幾秒。Ferry 只開一個，其餘都走 channel，不跑 shell，就像 `ssh -W` 開的那樣：`sshd` 不肯轉發到 Unix socket 時，改連 loopback 上的一個 port，每條連線先交出秘密。只有加上 `--remote-join` 時，每條連線才各開一個 session。
+- **一個 session。** host 上每個 session 都要跑你的登入 shell 與它的啟動檔，可能要好幾秒。Ferry 只開一個，其餘都走 channel，不跑 shell，就像 `ssh -W` 開的那樣：`sshd` 不肯轉發到 Unix socket 時，改連 loopback 上的一個 port，每條連線先交出秘密。只有加上 `--remote-join` 時，每條連線才各開一個 session。`sshd` 預設讓一條 SSH connection 同時有 10 個 session，即 `MaxSessions`；這時 Ferry 最多用 9 個，放行的比較少時就用較少的 stream 繼續，最少一條，總共要 4 個。
+- **優先以 AES-GCM 加密。** 在 Ferry 自己的 SSH connection 上，Ferry 讓 `ssh` 優先用 `aes128-gcm@openssh.com`，兩端的處理器都有 AES 指令時，大約是 OpenSSH 自己第一選擇的兩倍快；除了某些小型 ARM 板子，幾乎所有處理器都有。Ferry 只看得到本機的；host 沒有這些指令而變慢，或你想用別的演算法時，在 `~/.ssh/config` 為它設定 `Ciphers`，例如用 `Ciphers -aes128-gcm@openssh.com` 把它拿掉：只要你或系統的設定讓清單和 `ssh` 本來的不同，Ferry 就維持原樣。
+- **不會再登入一次。** Ferry 在 host 上執行的東西，都走這條 SSH connection，不然就失敗：它絕不自己再登入，之後也不會再問密碼。
 - **一切都走它。** host 唯一的 session，它探測 host、安裝 Ferry，然後成為 Ferry 的 monitor；monitor 啟動的 server；以及這次傳輸的 stream，都走該 host 唯一的一條 SSH connection，所以都會到同一台機器，即使 host 名稱可能通往好幾台，例如叢集在同一個名稱後面的幾個 login node。開好幾條的 `--ssh-connections` 已經拿掉：還帶著它的指令列會被拒絕，以 2 結束。
 - **SSH connection 斷了，傳輸就失敗**，和 rsync 一樣。client 與 host 上 Ferry 的 monitor 之間，兩個方向每 5 秒各送一次心跳，其他送來的東西（包括資料）也一樣算數，因此完全沒有東西送來的連線，例如網路斷了或筆電進入睡眠時，會在 30 秒內被發現，關閉的則會立即被發現；host 的 monitor 也會發現，並停下它在那裡啟動的東西。傳輸接著失敗，並說明原因，例如 `nothing came from fatcat for 30 s`；不會重新登入。已完成的檔案會留著，重新執行會略過它們。只是慢、或在等磁碟而什麼都不說的 server，絕不會被當成不在了。
 

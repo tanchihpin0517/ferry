@@ -111,7 +111,7 @@
   - `install`：安裝的結果。
   - `alive`：成為 monitor 之前，每 5 秒一行，不算進任何一段。
   - `monitor`：monitor 說出 `build=`、`socket=`、`port=`、`secret=`，以 `done` 結束。client 在這裡比對 build，不同就拒絕。
-- **client → host：一行一個指令。** script 讀一行執行一行：安裝的 script，最後是 `ferry_become <ferry> monitor --tag <tag>`。沒有別的要送時，client 每 5 秒送一個 `:`；host 的 watchdog 30 秒沒聽到 client，就結束這個 session，上傳中的檔案變大也算聽到 client。
+- **client → host：一行一個指令。** script 讀一行執行一行：安裝的 script，最後是 `ferry_become <ferry> monitor --tag <tag>`。傳輸只有這一個 host，而且它已有這個 build，或 `--remote-ferry` 指定了那裡的程式時，script 在探測之後自己做這最後一步，省一個往返：這兩步之間 client 不問什麼、也不等什麼，所以一定在 monitor 的 30 秒內跟上它；有兩個 host 時，一個可能要等另一個安裝。沒有別的要送時，client 每 5 秒送一個 `:`；host 的 watchdog 30 秒沒聽到 client，就結束這個 session，上傳中的檔案變大也算聽到 client。它計數用的檔案放在 session 自己建立的目錄裡，權限 0700，在 `$TMPDIR`、`/tmp`、家目錄中第一個建得起來的地方：別的使用者先在那個名稱放了什麼，都不會寫進去。`mkdir` 說建好了還不夠，因為有些 `mkdir` 對別的使用者同時建立的目錄也這麼說：要用 `ls` 看一次，確定它是目錄、不是連結，屬於這個使用者，而且別人不能寫入，才會使用；裡面的檔案也以獨佔方式建立。不能確定是 session 自己的，就原樣留著。沒有地方可用時，monitor 出現之前就沒有 watchdog。
 - **上傳。** host 下載不了 release，或驗不了 SHA-256 時，client 送出上傳的 script，接著原樣送出 binary，開發版則是原始碼的 tar，由 host 的 `cat` 讀到結尾。驗過才裝：binary 照 SHA-256，host 沒有工具時照大小；開發版建好之後，要能執行，並說出自己是那個 build。上傳是這個 session 讀的最後一樣東西：script 讀完，就成為 monitor。
 - **標準錯誤**直接接到 client 的終端機，monitor 的、以及它轉來的 server 的也是。
 - **結束。** 成為 monitor 之後不再傳東西，client 一直握著；client 放手，monitor 讀到輸入的結尾，就當 client 走了。它在連結關掉之後才結束。
@@ -126,7 +126,7 @@
 3. client → monitor：`Follow { compress }`。它說明這條連線是連結：monitor 讀到它之前，還不知道自己會不會一直握著這條連線。
 4. 兩端 ready：一條 control pipe，雙向。
 
-client 也在它上面以 `Ping` 與 `Pong` 量往返時間，決定傳輸要幾條 stream。
+client 也在它上面以 `Ping` 與 `Pong` 量往返時間，決定傳輸要幾條 stream：兩端一 ready 就量，取三次裡最短的，只量一次，和 server 的啟動同時進行，所以沒有誰單獨等它，watch 後面的每一輪也不再量。那時連結上的其他東西都很小，不會把它墊高：0.2 到 14 ms，量到的和單獨量一樣（2027-01-02，模擬的網路）。
 
 ### sudo 的檢查
 
@@ -180,7 +180,7 @@ ready 之後，server 什麼都不改，等 client 比對完兩個 root，送來
 3. host 上的 server，由 listener 讀 `01` 或秘密，回開頭標記，它經 socket pair 到另一邊的 server。
 4. 每個 server 讀標頭，跳到對面來的開頭標記，就 ready：manifest、data、answers 與 control。
 
-K 條 stream 各做一次，編號 0 到 K−1，K = min(8, max(1, ⌈RTT ÷ 15 ms⌉))，RTT 是連結量到的、到最遠的 host 的往返時間，本機是一條；`Proceed` 告訴每個 server 有幾條。第一條攜帶每條 pipe；其他的只攜帶 data 的塊。
+K 條 stream 各做一次，編號 0 到 K−1，K = min(8, max(1, ⌈RTT ÷ 2 ms⌉))，RTT 是連結量到的、到最遠的 host 的往返時間，本機是一條；`Proceed` 告訴每個 server 有幾條。第一條攜帶每條 pipe；其他的只攜帶 data 的塊。
 
 ### 交接
 
@@ -208,6 +208,8 @@ K 條 stream 各做一次，編號 0 到 K−1，K = min(8, max(1, ⌈RTT ÷ 15 
 ### `--remote-join`
 
 給 SSH 既不轉發到 socket、也不轉發到 port 的 host 用，由使用者以 `--remote-join` 指定。連結、control connection 與 stream 的 channel，都經過 host 的 shell，執行 `ferry server --join <socket>`：加入的行程先在標準輸出寫開頭標記，再把自己的標準輸入與輸出交給 socket（[交接](#交接)）。之後同上，只是沒有 `01`。shell 印的東西在開頭標記之前，讀的一方跳過；shell 留下的程式在它之後才寫進來的，只會寫進協定裡，傳輸失敗。
+
+這樣的 channel 每條都是一個 session，`sshd` 只放行一定的數量，所以 stream 最多四條，兩邊都是 host 時最多兩條；見 [Connection](architecture.zh-TW.md#connection)。一邊的 server 在 host、另一邊在本機時，每條 stream 的 channel 在兩個 server 收到 `Proceed` 之前就啟動：client 讀到它的開頭標記為止，`Proceed` 再說有幾條成功。之後 client 在每條上寫標頭，並把本機 server 的那一端交給它，裡面已寫好標頭和 client 自己的開頭標記。
 
 ## 連線怎麼攜帶 pipe
 
@@ -254,7 +256,7 @@ pipe 上的每筆記錄是長度（varint）加 postcard 編碼；一筆最多�
 
 | 編號 | pipe | 方向 | 攜帶 | 窗口 |
 |---|---|---|---|---|
-| 0 | control | 雙向 | client 的 `Proceed` 與 `Snapshot`；server 每秒的 metrics 與 stream 送收了多少、它的 snapshot、它的失敗，以及它的 peer 做完了 | 無 |
+| 0 | control | 雙向 | client 的 `Proceed`、`Snapshot` 與 `Streams`；server 每秒的 metrics 與 stream 送收了多少、它的 snapshot、它的 stream 到了沒有與開始了沒有、它的失敗，以及它的 peer 做完了 | 無 |
 | 1 | reports | server → client | 計數、dry run 列出的路徑、警告、佇列、正在傳的檔案、最近刪除的、thread 在忙什麼、等級；最後是 profile | 1 MiB |
 
 **stream**
@@ -328,6 +330,7 @@ packet 是 `[type：1 個位元組][長度：4 個位元組，little-endian][pay
 | `Proceed { guard, streams }` | client → server | 可以繼續：它絕不能進入或刪除什麼，以及有幾條 stream |
 | `Error { message }` | server → client，作為回覆；peer → peer，在 stream 上 | 送的一方失敗了，停下 |
 | `Snapshot` | client → server | 它的 thread 停在哪裡 |
+| `Streams` | client → server | 它的 stream 到了沒有，在某條 stream 的 channel 結束或遲到時問 |
 | `Unreadable { reason }` | server → client | Source 因為讀不到它的 root 而拒絕 `Hello`，然後結束；client 以 23 結束 |
 
 `Control` 還有 `Done`，沒有東西送它：Destination 做完走 answers，server 做完以 report 走它的 control pipe。
@@ -369,7 +372,7 @@ packet 是 `[type：1 個位元組][長度：4 個位元組，little-endian][pay
 | `Awaiting { ids }` | monitor → client | 被叫停之後，它還在等什麼 |
 | `Look`、`Looked { id, outside }` | client → monitor，回覆 | 它啟動的從外面看起來怎樣 |
 
-**`Report`**，server 給 client：在它的 control pipe 上，每秒的 `Metrics` 與 `Carried`，以及 `Snapshot`、`Failed` 與 `Done`；在它的 reports pipe 上，`Counts`、`Listed`、`Said`、`Queues`、`Transferring`、`Deleted`、`Busy`、`Levels`，最後是 `Profile`。watcher 的，在它的 control pipe 上：`Watching`、`Changed`，以及 `Unwatched { path, why }`。`Round` 與 `Waiting`，即 watch 的一輪開始，以及兩輪之間在等什麼，是 client 自己給顯示用的，和 `Busy`、`Levels` 一樣，不經過任何連線。
+**`Report`**，server 給 client：在它的 control pipe 上，每秒的 `Metrics` 與 `Carried`，以及 `Joined`（它的 stream 都到了）、`Started`（每條都開始了）、`Lacking`（沒有全到時對 `Streams` 的回答）、`Snapshot`、`Failed` 與 `Done`；在它的 reports pipe 上，`Counts`、`Listed`、`Said`、`Queues`、`Transferring`、`Deleted`、`Busy`、`Levels`，最後是 `Profile`。watcher 的，在它的 control pipe 上：`Watching`、`Changed`，以及 `Unwatched { path, why }`。`Round` 與 `Waiting`，即 watch 的一輪開始，以及兩輪之間在等什麼，是 client 自己給顯示用的，和 `Busy`、`Levels` 一樣，不經過任何連線。
 
 ## pipe 攜帶什麼
 

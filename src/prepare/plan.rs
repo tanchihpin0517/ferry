@@ -76,6 +76,17 @@ pub fn check(
     } else {
         ("copying", "copy")
     };
+    // Nothing could keep either off the other's root.
+    if same_kernel(source, destination) {
+        for (root, named) in [(source, from), (destination, to)] {
+            if root.exists && root.chain.is_empty() {
+                return Verdict::Refuse(format!(
+                    "cannot tell what {} is, to see that neither root holds the other.",
+                    named.shown
+                ));
+            }
+        }
+    }
     if let Some(overlap) = overlap(source, destination) {
         let (from, to) = (from.shown, to.shown);
         return Verdict::Refuse(match overlap {
@@ -312,6 +323,33 @@ mod tests {
         // A Destination missing beside the Source is not inside it.
         let a_sibling = root("/a2", &[], false);
         assert_eq!(verdict(&a, &a_sibling, true, &to), Verdict::Ok);
+    }
+
+    /// A root that is there, and that looking at failed for, could not be
+    /// kept from the other: refused, on the same kernel.
+    #[test]
+    fn a_root_that_cannot_be_told_is_refused() {
+        let a = root("/a", &[10], true);
+        let unknown = RootIdentity {
+            chain: Vec::new(),
+            ..root("/b", &[], true)
+        };
+        let to = local("dst");
+        for delete in [false, true] {
+            refused(
+                verdict(&a, &unknown, delete, &to),
+                "cannot tell what dst is",
+            );
+            refused(
+                verdict(&unknown, &a, delete, &to),
+                "cannot tell what src is",
+            );
+        }
+        let elsewhere = RootIdentity {
+            kernel: "another".to_owned(),
+            ..unknown
+        };
+        assert_eq!(verdict(&elsewhere, &a, true, &to), Verdict::Ok);
     }
 
     #[test]

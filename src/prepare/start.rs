@@ -60,7 +60,11 @@ pub fn sudo(asked: bool, place: &mut Place) -> Result<()> {
         .monitor
         .as_ref()
         .context("the monitor is followed before sudo")?;
-    place.sudo = Some(Sudo::prepare(monitor, place.transport.place())?);
+    place.sudo = Some(Sudo::prepare(
+        monitor,
+        place.transport.place(),
+        place.transport.node().stopping(),
+    )?);
     Ok(())
 }
 
@@ -116,7 +120,7 @@ pub fn start(
         .expect("installed before any server starts");
     // Only the server runs through sudo; what joins it does so as the login
     // user.
-    let mut control = match &at.monitor {
+    let control = match &at.monitor {
         Some(monitor) => {
             let asks = sudo.map(|sudo| {
                 if sudo.asks_password() {
@@ -128,13 +132,16 @@ pub fn start(
             let first = sudo.map(Sudo::first).unwrap_or_default();
             monitor
                 .server(asks, &first, &worker)
-                .with_context(|| place.clone())?
+                .with_context(|| place.clone())
         }
         None => transport.control(
             &remote::script(&program, &["server", "--lifeline"]),
             &worker,
-        )?,
+        ),
     };
+    // Nothing else would say that one which could not be asked for, or
+    // started, is not there to wait for.
+    let mut control = control.inspect_err(|_| worker.not_started())?;
     let mut welcome = control
         .handshake(hello(role, root))
         .with_context(|| place.clone())?;
@@ -166,7 +173,7 @@ impl Started {
     }
 }
 
-/// A server told to go on: the stream to it is yet to be made.
+/// A server whose root is agreed to: the stream to it is yet to be made.
 pub struct Going {
     pub side: follow::Side,
     welcome: Welcome,
@@ -184,15 +191,23 @@ impl Going {
             worker: self.side.worker.clone(),
         }
     }
+
+    /// Tells it to go on, kept by `guard`, its `streams` to come, or on
+    /// their way.
+    pub fn proceed(&self, guard: Guard, streams: u8) -> Result<()> {
+        self.side
+            .control
+            .sender()
+            .send(&Control::Proceed(Proceed { guard, streams }))
+            .with_context(|| format!("tell {} to go on", self.side.name))?;
+        // Only now: what it reads first is to go on.
+        self.side.worker.on_ask(self.side.control.asker());
+        Ok(())
+    }
 }
 
-/// Tells a started server to go on, kept by `guard`, its `streams` to come.
-pub fn proceed(
-    started: Started,
-    guard: Guard,
-    streams: u8,
-    options: &RemoteOptions,
-) -> Result<Going> {
+/// A started server as the stream reaches it.
+pub fn going(started: Started, options: &RemoteOptions) -> Result<Going> {
     let Started {
         name,
         transport,
@@ -203,10 +218,6 @@ pub fn proceed(
         sudo,
         ..
     } = started;
-    control
-        .sender()
-        .send(&Control::Proceed(Proceed { guard, streams }))
-        .with_context(|| format!("tell {name} to go on"))?;
     let socket = std::str::from_utf8(&welcome.socket)
         .with_context(|| format!("the socket of {name} is not UTF-8"))?;
     let mut join = vec!["server", "--join", socket];

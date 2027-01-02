@@ -238,9 +238,9 @@ two servers, goes through one module, the **transport**. Its principles:
    SSH connection, and each stream is a channel of it, or, between two
    hosts, a channel of each, joined; with both servers on this machine, a
    socket pair. One channel carries at most its window, 2 MiB, each round
-   trip, so a transfer has one stream for each 15 ms of the round trip to
+   trip, so a transfer has one stream for each 2 ms of the round trip to
    its farthest host, as the link to Ferry's monitor there times it, from
-   one to eight: K = min(8, max(1, ⌈RTT ÷ 15 ms⌉)), one on this machine.
+   one to eight: K = min(8, max(1, ⌈RTT ÷ 2 ms⌉)), one on this machine.
    The first carries every pipe; the data's bytes are cut into chunks of
    at most 2 MiB, each whole on any of the streams, numbered, and put back
    in order by the reader's transport. A chunk's number comes off the
@@ -604,10 +604,41 @@ trip: about 17 MB/s at 120 ms. A TCP connection, for its part, is held back
 by congestion control and losses, whatever its channels. On a path with a
 long round trip, the data's chunks so go over several channels of the
 one SSH connection, which need no login, so that the window is not the
-limit; on a short one, as to fatcat (1.7 ms) or nano4 (6.5 ms), there is
-one, as more were no faster there. The heartbeat waits behind all of them
-in the one TCP connection, which the data coming meanwhile covers; see
-[Monitors](#monitors).
+limit. The heartbeat waits behind all of them in the one TCP connection,
+which the data coming meanwhile covers; see [Monitors](#monitors).
+
+**Decided** (2027-01-02): a stream for each 2 ms, where it was for each
+15 ms, which filled 1 Gbit/s alone. A window each 2 ms is about 1 GB/s, as
+much as the one core an SSH connection is ciphered on carries, with
+`aes128-gcm`; up to about 1 ms, where that core is the limit, there is one.
+Measured pushing 1 GiB over a simulated 10 Gbit/s, in MB/s, the medians of
+two or three rounds in turn, the streams now chosen in bold:
+
+| Round trip | TCP buffers | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| 0.2 ms | default | **940** | 966 | | 1002 | 910 |
+| 1 ms | default | **944** | 978 | | 961 | 810 |
+| 2 ms | default | 788 | **995** | | 902 | 791 |
+| 3 ms | default | 568 | **748** | 723 | 701 | 616 |
+| 5 ms | default | 363 | 483 | **481** | 466 | 421 |
+| 5 ms | to 64 MiB | 362 | 660 | **896** | 934 | 902 |
+| 14 ms | default | 137 | 183 | 183 | 182 | **185** |
+| 14 ms | to 64 MiB | 137 | 264 | 376 | 476 | **732** |
+
+With the system's default TCP buffers, they are the limit from some 3 ms
+on. What it costs is on slow connections: each stream has some data waiting
+in `ssh`, which all else on the connection waits behind. At 20 ms, where
+there were two and are now eight, pushing:
+
+| | 50 Mbit/s | 10 Mbit/s | 2 Mbit/s |
+|---|---|---|---|
+| A shell's echo, on the same connection | 0.42 → 0.45 s | 0.90 → 1.07 s | 3.0–3.6 → 4.1 s |
+| The heartbeat's delay, at most | 0.42 → 0.49 s | 0.92 → 1.22 s | 3.3–3.6 → 4.5 s |
+| From Ctrl-C to the end | 0.7 → 1.0 s | 2.0 → 2.3 s | 6.5–7.4 → 9.2 s |
+
+From about 100 ms on, there were seven or eight before. How fast the
+connection is would say more than its round trip alone, but is not known
+before the data goes.
 
 ## Connections
 
@@ -637,8 +668,37 @@ runs on the host.
   bytes on macOS. No setting turns this off: a ControlMaster of your own is
   found without one. Every `ssh` Ferry runs also gets `RemoteCommand=none`,
   `ClearAllForwardings=yes`, `PermitLocalCommand=no`, and `ForwardX11=no`,
-  as its sessions run their own commands and need no forwarding, and
-  `ConnectTimeout=10` unless `ssh -G` shows one of yours.
+  as its sessions run their own commands and need no forwarding;
+  `Compression=no`, as Ferry compresses what it sends itself, on many
+  cores, and `ssh` would do it again on one; and
+  `ConnectTimeout=10` unless `ssh -G` shows one of yours. A master of your
+  own that is up already keeps the compression it has.
+- **Ferry's own master takes AES-GCM first.** All a transfer sends to a
+  host goes over one SSH connection, encrypted on one core at each end, and
+  OpenSSH's first choice, `chacha20-poly1305@openssh.com`, holds it back on
+  a fast network: 1 GiB went at 490 MB/s with it, and at 963 MB/s with
+  `aes128-gcm@openssh.com`, over a simulated link with no limit. So the
+  client puts that one first, and the rest of `ssh`'s list after it, for a
+  host that has not got it. It does so only for a master of Ferry's own;
+  where `ssh` has it, and not first; where its processor has AES
+  instructions; and where the list is the one `ssh` comes with, as `ssh -F
+  none -G` says it, which is waited for 30 seconds at most, and done
+  without then, so that `Ciphers` in your configuration, or the
+  system's, as a distribution's crypto policy, is left as it is. Whether
+  the host's processor has the instructions is not known before the login:
+  on one without, as some small ARM boards, it may be slower.
+- **What goes through the master never logs in by itself.** Where the
+  master is gone, or refuses a session, as `sshd` does past its
+  `MaxSessions`, `ssh` would connect anew, with a key, or asking for a
+  password: a second connection, maybe to another machine. And with
+  `ControlMaster yes` in your configuration, `ssh` never shares a master at
+  all. So every `ssh` but the `ssh -N` that logs in gets `ControlMaster=no`,
+  `BatchMode=yes` and `PreferredAuthentications=none`, and
+  `ProxyCommand=false`, which connects to nothing: it goes through the
+  master, or fails at once. A `ProxyCommand` takes the place of a
+  `ProxyJump`, and stops `CanonicalizeHostname`, and both are in what `%C`
+  stands for; so where `ssh -G` shows either, it is also given the path of
+  the master's socket, as `ssh -G` says it with the options of the login.
 - **Everything on a host goes over its one SSH connection.** A host name may
   lead to several machines, as a cluster's login nodes behind one name do,
   and each new SSH connection may land on another: a stream over a second
@@ -683,7 +743,8 @@ runs on the host.
   how many: each a channel over the host's SSH connection to a server on a
   host, or a socket pair to one on this machine. Each says its number
   first, in its header, with the level its pipes are compressed at, and
-  the server takes them all before its peer starts.
+  the server takes them all before its peer starts. With `--remote-join`
+  there are fewer; see below.
 - **The stream reaches its servers with no shell.** Once a server is
   running, it waits on a Unix socket in a private directory on the host,
   named by a random token, both learned over its control connection. On a
@@ -721,7 +782,20 @@ runs on the host.
   the monitor, or the server, through its socket. Such a channel runs
   through the user's shell, and only what the shell prints before the
   start mark is kept out: what it leaves running may still write into it.
-  So it is not done unasked, and it costs a session each. A joining
+  So it is not done unasked, and it costs a session each, of the 10
+  `sshd` lets one connection have, its `MaxSessions`, unless told
+  otherwise. Three go to the first session, the link, and a server, one
+  more to a watch's watcher, and your own ControlMaster may carry shells
+  of yours. So a transfer then has at most four streams; between two
+  hosts, two, or one where two names lead to one SSH connection. Where
+  `sshd` lets through fewer, or one does not start within the silence, the
+  transfer goes on with those that did: to or from this machine, the
+  streams' channels start before the servers are
+  told how many there are, and the client reads each one's start mark, and
+  writes it again. With none, preparing fails, naming `MaxSessions`.
+  Between two hosts, where each channel's output is the other's input, the
+  client reads no mark, and any stream refused, or not there within the
+  silence, fails the transfer. A joining
   process stays until what it joined is done with what it handed over, as
   sshd closes a session's input once its process exits; so the stream ends
   with its pipes' ends, not as the channel closes, and the monitor stays as
@@ -893,15 +967,19 @@ and each host, the top of what Ferry runs there. The peers know none of it.
 - **One silence.** Three times end anything, each the design's one
   silence, 30 seconds: how long a host may be silent before it is lost; how
   long what is awaited before a heartbeat may take, as a monitor's being
-  followed, or a connection's saying what it is; and the grace a host that
+  followed, a connection's saying what it is, or a channel's getting
+  through; and the grace a host that
   lost its connection gives what it started. Other times only change what
   is shown, or how a key is read: a wait is said past a second, a second
   Ctrl-C forces within 3 seconds, and where every thread is, is said once
   nothing moved for 60 seconds. Logging in has `ssh`'s own limits, and 30
   seconds for a ControlMaster that does not answer. A wait on a third party
   on the network has a floor on its progress: a download with `curl` gives
-  up after 10 seconds without connecting, or 30 below 1 KiB/s; with `wget`,
-  after 30 seconds of silence. A wait on a person is not timed; see below.
+  up after 10 seconds without connecting, or 30 below 1 KiB/s; and with
+  either tool, after 20 seconds in which nothing came, two thirds of the
+  silence, as the session hears nothing else of the client meanwhile and
+  would end first. A download also ends, leaving nothing, with its session,
+  or once the client is gone. A wait on a person is not timed; see below.
 - **A host's Liveness.** On the client, whether a host is there is said by
   one source at a time: while it logs in, `ssh`'s own limits; then the
   first session's lines, an `alive` among them every 5 seconds; then the
@@ -934,6 +1012,29 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   holds through `--remote-sudo`; where `sudo` puts a pipe of its own in
   between, as its I/O logging does, the server sees it, and says its
   lifeline cannot be relied on.
+- **A channel that does not get through fails the transfer.** An `ssh` that
+  is to carry a channel may end, as where `sshd` refuses one, or may wait
+  for ever, as where the ControlMaster, or what it runs on the host, no
+  longer answers. Of the link, and of a control connection, the client
+  waits for the start mark itself, for the silence at most. A stream's goes
+  to a server, which waits for its streams with no time of its own, and has
+  nothing that would break: so each server says on its control connection
+  when all its streams came, and when each started, which means that the
+  other has them too. Where a stream's channel to a server ends, or is not
+  through within the silence, before one of them was heard to say so of that
+  server, the client asks the server, which says if it lacks any: then the
+  transfer fails, and the failure names the channel, whatever the other
+  server, which sees the stream end, said first. The channel's end alone
+  says nothing, as it comes by another way than what the server says: a
+  small transfer may be done, and its channels end, before a client held up
+  reads the first word of it. And a server without its streams is told it is
+  over as the transfer ends, as the watcher is. A
+  channel not through yet is killed as the transfer ends, for whatever
+  reason: it holds nothing that could be lost. The one exception is a
+  stream with `--remote-join` to or from this machine, which is a session
+  `sshd` may refuse for its `MaxSessions`: the client waits for its start
+  mark itself, and the transfer does without it, so long as one started;
+  from then on it is as any other.
 - **What can be seen is waited for.** A server that is stopped, as by
   Ctrl-Z or `SIGSTOP`, is said to be, and waited for: once it goes on, so
   does the transfer. Whatever is awaited past a second is said, with how it
@@ -965,7 +1066,10 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   itself, waiting only for an upload. It saves a few round trips, about
   40 ms each to nano4, against a session's 1 to 2 seconds there; an upload
   still needs the heartbeat both ways; and without `--yes` it changes when
-  the user is asked. A faster start can be had apart from health.
+  the user is asked. A faster start can be had apart from health. Of this,
+  only the last step is done since 2027-01-02, where nothing is asked or
+  installed: the only host of a transfer that has this build becomes the
+  monitor without waiting for the client.
 - **A lifeline other than standard error.** Another descriptor, as 3, is
   closed by `sudo`'s `closefrom`, whose `-C` works only where sudoers sets
   `closefrom_override`. Linux's `PR_SET_PDEATHSIG` is cleared as `sudo`, a
@@ -989,8 +1093,11 @@ and each host, the top of what Ferry runs there. The peers know none of it.
 | Ctrl-Z | Stops the client alone: the hosts stop hearing its heartbeat, and after 30 seconds take it for gone. |
 
 A question to the user, whether to install on a host or to sync into a home
-directory, waits as long as it takes, but ends at the first Ctrl-C, `SIGTERM`
-or `SIGHUP`.
+directory, or for `sudo`'s password, waits as long as it takes, but ends at
+the first Ctrl-C, `SIGTERM` or `SIGHUP`, as does all of logging in: reading
+your SSH configuration, asking whether a ControlMaster is up, and an `ssh`
+that asks in the terminal. Nothing is asked again after, and the terminal's
+echo is put back.
 
 ### What the user is told
 
@@ -1168,7 +1275,10 @@ nothing to probe or install for it. On a host:
   builds. Each use of a build, and each install, marks its directory used, by
   its modification time, and removes the others beyond three, but for any
   used in the last hour: another client may have just probed it, and be
-  about to start it. The age comes from `find -mmin`; on a host without it,
+  about to start it. A monitor marks the build it runs used every 10
+  minutes, as a watch, or a long transfer, starts servers from it past the
+  hour too; but never a directory that is not a build's, as where
+  `--remote-ferry` names a program of yours. The age comes from `find -mmin`; on a host without it,
   as some container images are, the age is not known, and all but three are
   removed, so that old builds never pile up.
 - **Releases are built by CI.** A release workflow, on a tag `v<version>`

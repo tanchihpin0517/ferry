@@ -42,6 +42,7 @@ use crate::compare::Comparer;
 use crate::dirs::{self, DirCache};
 use crate::filter::Filter;
 use crate::fsys;
+use crate::interrupt::LetIn;
 use crate::mux::Mux;
 use crate::owners::Ownership;
 use crate::pool::{self, Profiled};
@@ -138,9 +139,10 @@ struct State {
     failures: AtomicU64,
     /// Paths the Source could not read.
     source_problems: AtomicU64,
-    /// The directories let into, and not finished yet, with the permissions
-    /// they had: given back should the transfer fail before.
-    let_in: Mutex<HashMap<Vec<u8>, u32>>,
+    /// The directories let into, and not finished yet: given back the
+    /// permissions they had should the transfer fail before, or the process be
+    /// interrupted.
+    let_in: Mutex<HashMap<Vec<u8>, LetIn>>,
     /// Where the stages that delete count what they delete, as it goes.
     reporter: Reporter,
     /// The latest of what was deleted, to report.
@@ -417,10 +419,9 @@ pub fn run_on_pipes(reading: Reading, mux: Mux, options: &Options) -> Result<Sum
         stop.close();
         reporter.close();
     });
-    if let Err(error) = stop.result() {
-        restore_let_in(state, dirs);
-        return Err(error);
-    }
+    // Every stage has ended, with the temporary files it had.
+    restore_let_in(state);
+    stop.result()?;
     Ok(Summary {
         failed: state.failures.load(Ordering::Relaxed),
         problems: state.source_problems.load(Ordering::Relaxed),

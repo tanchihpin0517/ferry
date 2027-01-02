@@ -605,11 +605,39 @@ pub fn hand(socket: &Path, end: &UnixStream, scope: &Scope) -> Result<()> {
     }
 }
 
+/// What a joining process joins, or what it joins it to, is gone: a server
+/// that ended, whose socket nothing listens at any more, or an `ssh`, which
+/// read its output. Nothing for it to say: why is known where that ended,
+/// and may have been said already, which its own word would only hide.
+#[derive(Debug)]
+pub struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("its other end is gone")
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// `error`, as [`Gone`] where it says so.
+fn or_gone(error: io::Error) -> anyhow::Error {
+    use io::ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, NotFound};
+    match error.kind() {
+        NotFound | ConnectionRefused | BrokenPipe | ConnectionReset => {
+            anyhow::Error::from(error).context(Gone)
+        }
+        _ => error.into(),
+    }
+}
+
 /// Joins the server waiting at the socket `socket`, handing it this
 /// process's standard input and output, and waits until the server is done
 /// with them. The socket must be named by a token, in a directory no one
 /// else may write to: this user's alone, or, with `sudo`, for a server
 /// started through `sudo` by this user, root's, with the socket this user's.
+/// Fails with [`Gone`] where the server, or what reads this process's
+/// output, is.
 pub fn join(socket: &str, sudo: bool) -> Result<()> {
     let path = Path::new(socket);
     let token = path
@@ -625,7 +653,9 @@ pub fn join(socket: &str, sudo: bool) -> Result<()> {
         .with_context(|| format!("inspect {}", directory.display()))?;
     let me = rustix::process::getuid().as_raw();
     let private = if sudo {
-        let socket = fs::symlink_metadata(path).with_context(|| format!("inspect {socket}"))?;
+        let socket = fs::symlink_metadata(path)
+            .map_err(or_gone)
+            .with_context(|| format!("inspect {socket}"))?;
         (metadata.uid() == 0 || metadata.uid() == me)
             && metadata.mode() & 0o022 == 0
             && socket.uid() == me
@@ -638,10 +668,14 @@ pub fn join(socket: &str, sudo: bool) -> Result<()> {
             directory.display()
         );
     }
-    let stream = UnixStream::connect(path).with_context(|| format!("join {}", path.display()))?;
+    let stream = UnixStream::connect(path)
+        .map_err(or_gone)
+        .with_context(|| format!("join {}", path.display()))?;
     // Before the server writes anything on the path, so that the client
     // knows where it starts.
-    super::start::write(&mut io::stdout().lock()).context("write the start mark")?;
+    super::start::write(&mut io::stdout().lock())
+        .map_err(or_gone)
+        .context("write the start mark")?;
     let input = io::stdin();
     let output = io::stdout();
     let fds = [input.as_fd(), output.as_fd()];
@@ -654,6 +688,7 @@ pub fn join(socket: &str, sudo: bool) -> Result<()> {
         &mut control,
         SendFlags::empty(),
     )
+    .map_err(|error| or_gone(error.into()))
     .context("hand over the path")?;
     // The server says it took them, then nothing more: reading ends once it
     // closes its end.

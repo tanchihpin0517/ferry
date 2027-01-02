@@ -5,7 +5,7 @@
 use anyhow::Result;
 
 use crate::dirs::DirCache;
-use crate::fsys;
+use crate::interrupt::LetIn;
 use crate::manifest::Entry;
 use crate::report::ShownPath;
 
@@ -41,20 +41,20 @@ pub(super) fn finish_directory(
         warned,
     );
     // Its permissions were set, or were never to be: it is let in no more.
-    state.let_in.lock().expect("not poisoned").remove(path);
+    let let_in = state.let_in.lock().expect("not poisoned").remove(path);
+    if let Some(let_in) = let_in {
+        let_in.disarm();
+    }
     Ok(set?)
 }
 
 /// Gives each directory let into, and not finished, the permissions it had,
 /// deepest first, so that each is still reached through its parent: the
-/// transfer failed, and will set them no more.
-pub(super) fn restore_let_in(state: &State, dirs: &DirCache) {
-    let mut let_in: Vec<(Vec<u8>, u32)> =
+/// transfer is over, and will set them no more.
+pub(super) fn restore_let_in(state: &State) {
+    let mut let_in: Vec<(Vec<u8>, LetIn)> =
         state.let_in.lock().expect("not poisoned").drain().collect();
     let_in.sort_by_key(|(path, _)| std::cmp::Reverse(depth(path)));
-    for (path, mode) in let_in {
-        if let Ok(directory) = dirs.open(&path) {
-            let _ = fsys::set_mode(&*directory, mode);
-        }
-    }
+    // Each as it is dropped, in order.
+    drop(let_in);
 }

@@ -22,8 +22,10 @@ use anyhow::{Context, Result, bail};
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 
 use crate::interrupt;
+use crate::profile::State;
 use crate::protocol::{Launch, SudoAsks};
 use crate::transport::monitor::{Monitor, Ran};
+use crate::transport::scope::Scope;
 
 /// How many times a password typed in is asked for, as `sudo` does.
 const TRIES: usize = 3;
@@ -66,8 +68,9 @@ impl Sudo {
     /// `FERRY_SUDO_PASSWORD`, or asks for it on the terminal, and checks it.
     /// Both run Ferry itself, harmlessly, to say its build: sudoers may ask
     /// no password for it alone, and a password `sudo` did not read would be
-    /// the server's first input.
-    pub fn prepare(monitor: &Arc<Monitor>, host: &str) -> Result<Self> {
+    /// the server's first input. Once `stopping` ends, as the user asks to
+    /// stop, it asks for none, and waits for none.
+    pub fn prepare(monitor: &Arc<Monitor>, host: &str, stopping: &Scope) -> Result<Self> {
         let shown = crate::status::show(format!("checking sudo on {host}"));
         let free = monitor.run(
             Launch::SudoCheck {
@@ -93,12 +96,16 @@ impl Sudo {
         let mut tries = 0;
         loop {
             tries += 1;
+            stopping.check()?;
+            let prompt = format!("[sudo] password for {host}: ");
             let sudo = Self {
-                password: Some(ask(&format!("[sudo] password for {host}: "), host)?),
+                password: Some(ask(&prompt, host, stopping)?),
             };
             match sudo.check(monitor, host) {
                 Ok(()) => return Ok(sudo),
-                Err(error) if tries == TRIES => return Err(error),
+                // Stopped, the check was too: it says nothing of the
+                // password.
+                Err(error) if tries == TRIES || stopping.ended().is_some() => return Err(error),
                 Err(error) => crate::status::say(format_args!("{error:#}")),
             }
         }
@@ -156,12 +163,15 @@ fn put_echo_back() {
     if let Some(settings) = ECHOING.lock().expect("not poisoned").take()
         && let Ok(terminal) = File::options().read(true).write(true).open("/dev/tty")
     {
-        let _ = termios::tcsetattr(&terminal, OptionalActions::Now, &settings);
+        crate::terminal::put_back(&terminal, &settings);
     }
 }
 
-/// Asks for a password on the terminal, without showing what is typed.
-fn ask(prompt: &str, host: &str) -> Result<Vec<u8>> {
+/// Asks for a password on the terminal, without showing what is typed: for
+/// as long as it takes, or until `stopping` ends. A thread of its own reads
+/// it, as macOS cannot poll `/dev/tty`; once stopped, it is left reading, as
+/// the process is about to exit.
+fn ask(prompt: &str, host: &str, stopping: &Scope) -> Result<Vec<u8>> {
     let _aside = crate::status::aside();
     let Ok(mut terminal) = File::options().read(true).write(true).open("/dev/tty") else {
         bail!(
@@ -176,16 +186,32 @@ fn ask(prompt: &str, host: &str) -> Result<Vec<u8>> {
     terminal.write_all(prompt.as_bytes())?;
     termios::tcsetattr(&terminal, OptionalActions::Now, &quiet)
         .context("turn the terminal's echo off")?;
-    let mut line = Vec::new();
-    let read = BufReader::new(&terminal).read_until(b'\n', &mut line);
+    let typed = read_line(&terminal, stopping);
     put_echo_back();
     drop(on_exit);
     let _ = terminal.write_all(b"\n");
-    read.context("read the password")?;
+    let mut line = typed.context("read the password")?;
     if line.last() == Some(&b'\n') {
         line.pop();
     }
     Ok(line)
+}
+
+/// Reads a line of `terminal`, until `stopping` ends; see [`ask`].
+fn read_line(terminal: &File, stopping: &Scope) -> Result<Vec<u8>> {
+    let terminal = terminal.try_clone()?;
+    let done = Scope::new()?;
+    let (read_in, read) = crossbeam_channel::bounded(1);
+    let reading = done.clone();
+    crate::threads::try_spawn("password", move || {
+        let mut line = Vec::new();
+        let ended = BufReader::new(&terminal).read_until(b'\n', &mut line);
+        let _ = read_in.send(ended.map(|_| line));
+        reading.end("read");
+    })?;
+    stopping.either(&done, None, State::Work);
+    stopping.check()?;
+    Ok(read.recv()??)
 }
 
 #[cfg(test)]

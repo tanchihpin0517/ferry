@@ -10,12 +10,18 @@
 //! The signals are blocked in every thread, and one thread waits for them,
 //! because a signal handler may do almost nothing safely, while a thread may
 //! remove files. A temporary file is created and registered in one step, and
-//! unregistered once it is renamed into place or removed.
+//! unregistered once it is renamed into place or removed. So is a directory
+//! let into, its permissions changed to work in it: registered as they are
+//! changed, and unregistered once they are set again.
 //!
 //! A gate keeps the two apart. Creating takes its shared side, so files are
 //! created in parallel; the cleanup takes its exclusive side, which waits for
 //! creations in progress, and never lets go, since the process exits. So no
-//! file is ever created unregistered, or after the cleanup.
+//! file is ever created unregistered, or after the cleanup. Letting into a
+//! directory takes the shared side too, and so does undoing either on the
+//! way, as when the transfer fails: what is half undone is done before the
+//! cleanup, and what is not is the cleanup's alone. So permissions are given
+//! back only after the temporary files they let be removed are.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -28,6 +34,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::fsys;
+use crate::protocol::FileKey;
 use crate::transport::child::{Child, Handle, Signal};
 
 const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
@@ -100,6 +108,50 @@ static ANSWERED: AtomicU64 = AtomicU64::new(0);
 type Temporaries = HashMap<u64, (Arc<OwnedFd>, Vec<u8>)>;
 
 static TEMPORARY: Mutex<Option<Temporaries>> = Mutex::new(None);
+
+/// Directories let into, by registration, each with the permissions it had.
+type LetIns = HashMap<u64, (Reached, u32)>;
+
+static LET_IN: Mutex<Option<LetIns>> = Mutex::new(None);
+
+/// How a directory let into is reached, to be given its permissions back.
+pub enum Reached {
+    /// By its own descriptor, which whoever works in it holds.
+    Open(Arc<OwnedFd>),
+    /// By its path under an open root, never through a symlink: for the
+    /// many there may be at once, more than there are descriptors. Another
+    /// directory at that path since, as `key` tells, is not it, and is left
+    /// as it is.
+    Under {
+        root: Arc<OwnedFd>,
+        path: Vec<u8>,
+        key: FileKey,
+    },
+}
+
+impl Reached {
+    /// How deep it is, for one reached through its parents.
+    fn depth(&self) -> usize {
+        match self {
+            Self::Open(_) => 0,
+            Self::Under { path, .. } => 1 + path.iter().filter(|&&byte| byte == b'/').count(),
+        }
+    }
+
+    /// Gives it back the permissions `mode`, as far as it can be reached.
+    fn give_back(&self, mode: u32) {
+        let _ = match self {
+            Self::Open(directory) => fsys::set_mode(&**directory, mode),
+            Self::Under { root, path, key } => fsys::open_under(&**root, path).and_then(|opened| {
+                match fsys::fstat(&opened)?.key() == *key {
+                    true => fsys::set_mode(&opened, mode),
+                    false => Ok(()),
+                }
+            }),
+        };
+    }
+}
+
 /// What runs before the process exits, by registration.
 type Runs = Vec<(u64, fn())>;
 
@@ -350,6 +402,15 @@ pub fn exit_now(code: i32) -> ! {
             );
         }
     }
+    let let_in = (0..100).find_map(|_| {
+        LET_IN.try_lock().ok().or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            None
+        })
+    });
+    if let Some(let_in) = let_in.and_then(|mut let_in| let_in.take()) {
+        give_back(let_in);
+    }
     if let Ok(paths) = PATHS.try_lock() {
         for path in paths.iter() {
             let _ = std::fs::remove_file(path);
@@ -503,6 +564,8 @@ impl Registered {
 
 impl Drop for Registered {
     fn drop(&mut self) {
+        // Not taken out of the registry and still there as the process exits.
+        let _gate = self.armed.then(|| GATE.read());
         let entry = TEMPORARY
             .lock()
             .ok()
@@ -543,7 +606,85 @@ fn register(directory: &Arc<OwnedFd>, name: Vec<u8>) -> Registered {
     Registered { id, armed: true }
 }
 
+/// A directory let into, which gets its permissions back as this is dropped,
+/// unless told they were set, or it was deleted: however the work in it
+/// ends, by an error as much as by a signal.
+pub struct LetIn {
+    id: u64,
+    mode: u32,
+}
+
+impl LetIn {
+    /// The permissions it had.
+    pub fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    /// Its permissions were set, or it was deleted: none are given back.
+    pub fn disarm(self) {
+        self.take();
+    }
+
+    fn take(&self) -> Option<(Reached, u32)> {
+        LET_IN.lock().ok()?.as_mut()?.remove(&self.id)
+    }
+}
+
+impl Drop for LetIn {
+    fn drop(&mut self) {
+        let _gate = GATE.read();
+        // Gone from the registry, it was given them back on a signal already,
+        // or is to be given none.
+        if let Some((reached, mode)) = self.take() {
+            reached.give_back(mode);
+        }
+    }
+}
+
+/// Opens a directory with `open`, which returns what its permissions were if
+/// it changed them to work in it, and then registers it, as `reached` says,
+/// to be given them back if the process is interrupted before they are set
+/// again.
+pub fn let_in(
+    open: impl FnOnce() -> io::Result<(OwnedFd, Option<u32>)>,
+    reached: impl FnOnce(&Arc<OwnedFd>) -> Reached,
+) -> io::Result<(Arc<OwnedFd>, Option<LetIn>)> {
+    let _gate = GATE.read().expect("not poisoned");
+    let (directory, mode) = open()?;
+    let directory = Arc::new(directory);
+    let let_in = mode.map(|mode| {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        LET_IN
+            .lock()
+            .expect("not poisoned")
+            .get_or_insert_with(HashMap::new)
+            .insert(id, (reached(&directory), mode));
+        LetIn { id, mode }
+    });
+    Ok((directory, let_in))
+}
+
+/// Gives each its permissions back, the deepest first, so that each is still
+/// reached through its parents.
+fn give_back(let_in: LetIns) {
+    let mut let_in: Vec<(Reached, u32)> = let_in.into_values().collect();
+    let_in.sort_by_key(|(reached, _)| std::cmp::Reverse(reached.depth()));
+    for (reached, mode) in let_in {
+        reached.give_back(mode);
+    }
+}
+
+/// Undoes what is not finished, in order: temporary files removed, then the
+/// permissions of the directories let into given back, which may leave them
+/// not to be removed from.
 fn remove_all() {
+    remove_files();
+    if let Some(let_in) = LET_IN.lock().ok().and_then(|mut let_in| let_in.take()) {
+        give_back(let_in);
+    }
+}
+
+fn remove_files() {
     if let Ok(paths) = PATHS.lock() {
         for path in paths.iter() {
             let _ = std::fs::remove_file(path);
@@ -606,6 +747,85 @@ mod tests {
         drop(gone);
         before_exit();
         assert_eq!(*RAN.lock().unwrap(), [2, 1]);
+    }
+
+    /// A directory let into gets its permissions back as what registers it is
+    /// dropped, but not once told they were set; the cleanup gives back the
+    /// rest, each reached through a parent that is given its own after.
+    #[test]
+    fn a_directory_let_into_is_given_its_permissions_back_but_not_once_set() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let inner = temp.path().join("outer/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let outer = temp.path().join("outer");
+        let set = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let root = Arc::new(fsys::open_root(temp.path().as_os_str()).unwrap());
+        let enter = |parent: &Arc<OwnedFd>, name: &[u8], path: &[u8]| {
+            let_in(
+                || fsys::open_directory_to_work_in(&**parent, name),
+                |opened| Reached::Under {
+                    root: Arc::clone(&root),
+                    path: path.to_vec(),
+                    key: fsys::fstat(opened).unwrap().key(),
+                },
+            )
+            .unwrap()
+        };
+        set(&outer, 0o500);
+        let (_, registered) = enter(&root, b"outer", b"outer");
+        assert_eq!(registered.as_ref().map(LetIn::mode), Some(0o500));
+        assert_eq!(mode(&outer), 0o700);
+        drop(registered);
+        assert_eq!(mode(&outer), 0o500);
+
+        let (_, registered) = enter(&root, b"outer", b"outer");
+        set(&outer, 0o710);
+        registered.unwrap().disarm();
+        assert_eq!(mode(&outer), 0o710);
+
+        // Another directory at its path since is not it: left as it is,
+        // whether the work failed or the process was interrupted.
+        let moved = temp.path().join("moved");
+        for interrupted in [false, true] {
+            set(&outer, 0o500);
+            let registered = enter(&root, b"outer", b"outer").1.unwrap();
+            std::fs::rename(&outer, &moved).unwrap();
+            std::fs::create_dir(&outer).unwrap();
+            set(&outer, 0o711);
+            if interrupted {
+                give_back(HashMap::from([(registered.id, registered.take().unwrap())]));
+            } else {
+                drop(registered);
+            }
+            assert_eq!(mode(&outer), 0o711, "interrupted {interrupted}");
+            std::fs::remove_dir(&outer).unwrap();
+            std::fs::rename(&moved, &outer).unwrap();
+        }
+
+        // As the cleanup does, of these alone: other tests have their own.
+        set(&inner, 0o400);
+        set(&outer, 0o000);
+        let (opened, first) = enter(&root, b"outer", b"outer");
+        let (_, second) = enter(&opened, b"inner", b"outer/inner");
+        assert_eq!((mode(&outer), mode(&inner)), (0o700, 0o700));
+        give_back(
+            [first, second]
+                .into_iter()
+                .flatten()
+                .map(|let_in| (let_in.id, let_in.take().unwrap()))
+                .collect(),
+        );
+        assert_eq!(mode(&outer), 0o000);
+        set(&outer, 0o700);
+        assert_eq!(mode(&inner), 0o400);
+        set(&inner, 0o700);
     }
 
     #[test]

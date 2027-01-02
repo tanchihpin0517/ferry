@@ -66,6 +66,9 @@ pub struct Ready<'a> {
     /// as asked, or as agreed to in a round before.
     allow_dangerous_destination: bool,
     cut_a_stream: bool,
+    /// The most streams a round has: as many as a transfer may, or, where
+    /// each takes a session on a host, as many as `sshd` let through.
+    most_streams: u8,
     under: Node,
 }
 
@@ -95,7 +98,7 @@ pub fn ready<'a>(request: Request<'a>, under: &Node) -> Result<Ready<'a>> {
     let mut places = Places::open(&[&source, &destination], under)?;
     // Each host is probed, once, which says what each root there is: `sync`
     // is between directories, and `copy` puts a file into a directory.
-    let kinds = probe::roots(&mut places, &[&source, &destination])?;
+    let kinds = probe::roots(&mut places, &[&source, &destination], remote.remote_ferry)?;
     // The home directory on a host, written `host:~`, is its path there from
     // now on, a path like any other.
     let source = at_home(source, &places)?;
@@ -119,6 +122,11 @@ pub fn ready<'a>(request: Request<'a>, under: &Node) -> Result<Ready<'a>> {
     for place in places.iter_mut() {
         start::sudo(remote_sudo, place)?;
     }
+    let most_streams = streams::most(
+        &places.of(&source).transport,
+        &places.of(&destination).transport,
+        remote.remote_join,
+    )?;
     Ok(Ready {
         places,
         source,
@@ -131,6 +139,7 @@ pub fn ready<'a>(request: Request<'a>, under: &Node) -> Result<Ready<'a>> {
         dry_run,
         allow_dangerous_destination,
         cut_a_stream,
+        most_streams,
         under: under.clone(),
     })
 }
@@ -169,6 +178,7 @@ pub fn round(ready: &mut Ready, hello: &impl Fn(Role, Vec<u8>) -> Hello) -> Resu
         dry_run,
         allow_dangerous_destination,
         cut_a_stream,
+        most_streams,
         under,
     } = ready;
     let hello = |role, root| Hello {
@@ -215,15 +225,31 @@ pub fn round(ready: &mut Ready, hello: &impl Fn(Role, Vec<u8>) -> Hello) -> Resu
             .filter_map(|location| places.of(location).monitor.as_ref())
             .filter_map(|monitor| monitor.round_trip())
             .max();
-        streams::count_for(round_trip)
+        streams::count_for(round_trip).min(*most_streams)
     });
-    let source = start::proceed(source_started, source_guard, count, remote)?;
-    let destination = start::proceed(destination_started, destination_guard, count, remote)?;
+    let source = start::going(source_started, remote)?;
+    let destination = start::going(destination_started, remote)?;
+    // Those that join a server on a host through the shell there start
+    // first, as `sshd` may not let through as many; then there are as many
+    // as it did.
+    let started = streams::start_channels(&source.server(), &destination.server(), count)?;
+    let count = match &started {
+        Some(started) => {
+            if started.count() < count {
+                *most_streams = started.count();
+            }
+            started.count()
+        }
+        None => count,
+    };
+    source.proceed(source_guard, count)?;
+    destination.proceed(destination_guard, count)?;
     let streams = streams::open(
         &source.server(),
         &destination.server(),
         *cut_a_stream,
         count,
+        started,
         remote.compression,
     )?;
     Ok(Round {
@@ -241,7 +267,7 @@ pub fn ready_host(place: &mut Place, remote: &RemoteOptions) -> Result<()> {
     if matches!(*place.transport, crate::transport::Transport::Local(_)) {
         return Ok(());
     }
-    probe::probe(place, &[])?;
+    probe::probe(place, &[], probe::Becomes::Nothing)?;
     let program = match install::needed(place, remote)? {
         install::Needed::There(program) => program,
         install::Needed::Install(planned) => {

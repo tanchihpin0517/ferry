@@ -388,3 +388,47 @@ fn a_stream_that_ends_before_its_header_fails_the_server() {
     assert!(!server.wait().unwrap().success());
     drop(input);
 }
+
+/// A joining process says why it cannot join, but not where the server it
+/// joins, or the `ssh` that reads its output, is gone: that is said where it
+/// ended, as the transfer's failure, which a line after it would only hide.
+#[test]
+fn a_joining_process_says_nothing_of_an_end_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let private = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(temp.path(), private).unwrap();
+    let token = |digit: &str| temp.path().join(digit.repeat(32));
+    let join = |socket: &std::path::Path, stdout: Stdio| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ferry"))
+            .args(["server", "--join"])
+            .arg(socket)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // Its socket removed, as it ended.
+    assert_eq!(join(&token("a"), Stdio::null()), "");
+    // Left behind, as by one killed.
+    drop(UnixListener::bind(token("b")).unwrap());
+    assert_eq!(join(&token("b"), Stdio::null()), "");
+    // What read its output gone, the server there.
+    let _listening = UnixListener::bind(token("c")).unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    assert_eq!(join(&token("c"), write.into()), "");
+    // Anything else is said.
+    let said = join(
+        &temp.path().join("gone").join("d".repeat(32)),
+        Stdio::null(),
+    );
+    assert!(said.contains("inspect"), "{said}");
+}

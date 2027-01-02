@@ -92,7 +92,7 @@ watcher 怎麼監看：
 1. **兩種 connection，兩者都是抽象的。** 透過 transport，client 開啟 **control connection**，每一條通往遠端的一個程式，用於準備與追蹤 server；見下文。它也建立兩個 server 之間的 **stream**，交給它們。SSH 的任何細節都不會外露，transport 也不知道程式是什麼：Ferry 安裝在哪裡、token 代表什麼，由元件自己說明。
 2. **連線 ready 之後攜帶 pipe，一種內容一條。** **pipe** 單向、依序、可靠：程式有什麼就寫什麼，像寫檔一樣，另一端讀到什麼就是什麼，自己切出一筆筆記錄。一端寫出的，另一端依寫出的順序讀到：不會遺失、多出、重複或損毀。否則就是連線斷了，傳輸失敗。ready 之前，對面的程式與設定都還不確定，連線原樣攜帶它的位元組；見[開啟即準備](#transport)。一條連線有哪些 pipe，由它的種類決定，兩端又是同一個 build：stream 有 control（雙向）、manifest 與 data（Source 寫）、answers（Destination 寫）；control connection 有 control（雙向）與 reports（server 寫）；到 host 的 monitor 的連結只有 control。見 [pipe 攜帶什麼](protocol.zh-TW.md#pipe-攜帶什麼)。不攜帶 pipe 的連線，是對面不是 Ferry、還不是、或誰都能寫的：host 的第一個 session（經過登入 shell）、sudo 的檢查、`ferry test` 的 fixture，以及 server 的生命線，即它的標準錯誤。
 3. **它唯一的目標是速度。** 在此保證之內，transport 盡可能快地搬運資料：途中不確認、不保留。一個 frame 放多少、什麼時候送、和什麼交錯、壓不壓縮、對方還收不收得下，都是 transport 的事，程式看不到。
-4. **stream 的條數照往返時間需要。** 一個 host 只有一條 SSH connection，每條 stream 都是它上面的一條 channel；兩邊都在 host 上時，是兩邊各一條 channel 接起來；兩個 server 都在本機時，是一對 socket。一條 channel 每個往返最多送它的 window，2 MiB，所以一次傳輸對最遠的 host 的往返時間（由連到那裡 Ferry 的 monitor 的連結量）每 15 ms 一條，一到八條：K = min(8, max(1, ⌈RTT ÷ 15 ms⌉))，本機一條。第一條帶每一條 pipe；data 的 bytes 切成最多 2 MiB 的塊，每塊整個走任一條 stream，帶著編號，由讀的一方的 transport 照編號排回。塊的編號從線路上來，不信任。這些 stream 都走同一條 TCP 連線，所以一起斷，任何一條斷了，傳輸就失敗。
+4. **stream 的條數照往返時間需要。** 一個 host 只有一條 SSH connection，每條 stream 都是它上面的一條 channel；兩邊都在 host 上時，是兩邊各一條 channel 接起來；兩個 server 都在本機時，是一對 socket。一條 channel 每個往返最多送它的 window，2 MiB，所以一次傳輸對最遠的 host 的往返時間（由連到那裡 Ferry 的 monitor 的連結量）每 2 ms 一條，一到八條：K = min(8, max(1, ⌈RTT ÷ 2 ms⌉))，本機一條。第一條帶每一條 pipe；data 的 bytes 切成最多 2 MiB 的塊，每塊整個走任一條 stream，帶著編號，由讀的一方的 transport 照編號排回。塊的編號從線路上來，不信任。這些 stream 都走同一條 TCP 連線，所以一起斷，任何一條斷了，傳輸就失敗。
 5. **它加的東西都在內部。** 每條 pipe 的結束（寫的一方關掉它時送出）與還回去的窗口，都是 transport 自己的 frame，由另一端的 transport 拿掉，程式看不到。pipe 的 sync（對面的程式把之前寫的都讀出來之後才返回）在 2026-11-20 拿掉了，因為 Ferry 沒有地方用到它。
 6. **它不讀取所攜帶的內容。** 對 transport 而言，pipe 的 bytes 不論裝什麼都一樣；它分辨不出錯誤與資料。誰先走，看的是它在哪條 pipe 上。
 7. **連線斷了，它就失敗。** pipe 在它的結束到達之前就結束（因為連線結束了），或連線讀取失敗，這條 pipe 就算斷了；讀它的程式因此失敗，傳輸也跟著失敗。pipe 上的每個等待，包括寫的一方等窗口，都在一個 [Scope](#monitor) 裡，Scope 一結束就返回：連線被當成斷了、它的 host 失去連線，或傳輸被停下。沉默不會讓它斷：程式可以一直等、什麼都不說，看它的工作要多久。不會重建連線：中斷的傳輸再執行一次，做過的會略過。
@@ -152,7 +152,30 @@ watcher 怎麼監看：
 - **壓縮之前，把一條 pipe 的 bytes 攢一段時間，例如 50 ms。** 快速連線上，每次 flush 之後都要等，什麼都換不到；慢速連線上壓得較好；見[壓縮](pipeline.zh-TW.md#壓縮)。
 - **gRPC、HTTP/2、QUIC。** RPC 框架帶著自己的分框與 async runtime，而 Ferry 的訊息自己分框，執行緒是會阻塞的。QUIC 要每個 host 開一個 UDP 的 port，但連線一律由 client 建立；它也需要 async runtime，UDP 比 TCP 更常被擋，一條連線的封包在使用者空間處理，CPU 成本高。
 
-**已決定**（2026-10-26）。SSH connection 的一條 channel 只能有一定量的未確認資料，即它的 window，在 OpenSSH 中為 2 MiB（`CHAN_SES_WINDOW_DEFAULT`），因此每個往返最多只能攜帶一個 window 的資料：在 120 ms 時約為 17 MB/s。至於 TCP 連線，無論其 channel 有多少，都會受壅塞控制與封包遺失所限。所以在往返時間長的路徑上，data 的塊分走同一條 SSH connection 上的幾條 channel，不需要登入，window 就不再是限制；在短的路徑上，例如到 fatcat（1.7 ms）或 nano4（6.5 ms），只有一條，因為多開在那裡並沒有比較快。心跳排在它們全部後面、同一條 TCP 連線裡，那段時間由送來的資料代替它；見 [Monitor](#monitor)。
+**已決定**（2026-10-26）。SSH connection 的一條 channel 只能有一定量的未確認資料，即它的 window，在 OpenSSH 中為 2 MiB（`CHAN_SES_WINDOW_DEFAULT`），因此每個往返最多只能攜帶一個 window 的資料：在 120 ms 時約為 17 MB/s。至於 TCP 連線，無論其 channel 有多少，都會受壅塞控制與封包遺失所限。所以在往返時間長的路徑上，data 的塊分走同一條 SSH connection 上的幾條 channel，不需要登入，window 就不再是限制。心跳排在它們全部後面、同一條 TCP 連線裡，那段時間由送來的資料代替它；見 [Monitor](#monitor)。
+
+**已決定**（2027-01-02）：每 2 ms 一條；之前是每 15 ms 一條，只填得滿 1 Gbit/s。每 2 ms 一個 window 約為 1 GB/s，正是一條 SSH connection 加密用的那一個核心以 `aes128-gcm` 送得了的量；約 1 ms 以內，限制就是那個核心，只有一條。在模擬的 10 Gbit/s 上推送 1 GiB，單位 MB/s，輪流跑兩到三輪取中位數，粗體是現在選的條數：
+
+| 往返時間 | TCP 緩衝 | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| 0.2 ms | 預設 | **940** | 966 | | 1002 | 910 |
+| 1 ms | 預設 | **944** | 978 | | 961 | 810 |
+| 2 ms | 預設 | 788 | **995** | | 902 | 791 |
+| 3 ms | 預設 | 568 | **748** | 723 | 701 | 616 |
+| 5 ms | 預設 | 363 | 483 | **481** | 466 | 421 |
+| 5 ms | 最大 64 MiB | 362 | 660 | **896** | 934 | 902 |
+| 14 ms | 預設 | 137 | 183 | 183 | 182 | **185** |
+| 14 ms | 最大 64 MiB | 137 | 264 | 376 | 476 | **732** |
+
+系統預設的 TCP 緩衝，從約 3 ms 起就是它在限制。代價在慢的連線上：每條 stream 都有一些資料在 `ssh` 裡等著送，連線上的其他東西都排在後面。20 ms 時，以前兩條，現在八條，推送：
+
+| | 50 Mbit/s | 10 Mbit/s | 2 Mbit/s |
+|---|---|---|---|
+| 同一條連線上的 shell，打字到回應 | 0.42 → 0.45 s | 0.90 → 1.07 s | 3.0–3.6 → 4.1 s |
+| 心跳最多晚多久 | 0.42 → 0.49 s | 0.92 → 1.22 s | 3.3–3.6 → 4.5 s |
+| 從 Ctrl-C 到結束 | 0.7 → 1.0 s | 2.0 → 2.3 s | 6.5–7.4 → 9.2 s |
+
+約 100 ms 以上，以前就有七、八條。連線有多快，比只看往返時間更說明問題，但資料送出之前並不知道。
 
 ## Connection
 
@@ -160,16 +183,18 @@ watcher 怎麼監看：
 
 **已決定。** 這是 [transport](#transport) 使用 SSH 的方式。每個 host 一個 `ssh` master，一條 TCP 連線。在它上面走 host 唯一的一個 session，它會成為 Ferry 在那裡的 monitor；連到 monitor 的 channel，每個 server 的 [control connection](#transport) 也在其中；以及把兩個 server 接起來的 stream。SSH connection 在 host 上執行任何東西之前登入。
 
-- **一個 host 一條 SSH connection，若你有自己的 ControlMaster 就共用它。** client 從 `ssh -G <host>` 讀取套用於該 host 的選項。若它們設定了 ControlMaster（`controlmaster` 不是 `false`，且 `controlpath` 不是 `none`），client 就不加任何 control 選項，SSH connection 就是你的 master 的。否則它使用自己的：`ControlMaster=auto`、`ControlPath=/tmp/ferry-<uid>/ssh/%C`，以及 `ControlPersist=600`，加上 `ServerAliveInterval=15` 與 `ServerAliveCountMax=4`，讓 host 約一分鐘沒有回應時，master 連同其上的一切一起結束：傳輸之前做的事，例如上傳，沒有別的東西看著，否則會在已經消失的連線上一直等到 TCP 放棄，長達數小時。你自己的 master 保留你給它的選項。無論哪一種，每個 host 只需輸入一次登入資訊或 OTP，而在保留時間內的後續執行完全不需要。control socket 放在 `/tmp` 下，是因為在 macOS 上 Unix socket 路徑限制為 103 個位元組。沒有任何設定能關閉此行為：你自己的 ControlMaster 不需設定就會被找到。Ferry 執行的每個 `ssh` 都另外加上 `RemoteCommand=none`、`ClearAllForwardings=yes`、`PermitLocalCommand=no` 與 `ForwardX11=no`，因為它的 session 執行自己的指令，也不需要轉發；`ssh -G` 沒有顯示你自己的 `ConnectTimeout` 時，再加上 `ConnectTimeout=10`。
+- **一個 host 一條 SSH connection，若你有自己的 ControlMaster 就共用它。** client 從 `ssh -G <host>` 讀取套用於該 host 的選項。若它們設定了 ControlMaster（`controlmaster` 不是 `false`，且 `controlpath` 不是 `none`），client 就不加任何 control 選項，SSH connection 就是你的 master 的。否則它使用自己的：`ControlMaster=auto`、`ControlPath=/tmp/ferry-<uid>/ssh/%C`，以及 `ControlPersist=600`，加上 `ServerAliveInterval=15` 與 `ServerAliveCountMax=4`，讓 host 約一分鐘沒有回應時，master 連同其上的一切一起結束：傳輸之前做的事，例如上傳，沒有別的東西看著，否則會在已經消失的連線上一直等到 TCP 放棄，長達數小時。你自己的 master 保留你給它的選項。無論哪一種，每個 host 只需輸入一次登入資訊或 OTP，而在保留時間內的後續執行完全不需要。control socket 放在 `/tmp` 下，是因為在 macOS 上 Unix socket 路徑限制為 103 個位元組。沒有任何設定能關閉此行為：你自己的 ControlMaster 不需設定就會被找到。Ferry 執行的每個 `ssh` 都另外加上 `RemoteCommand=none`、`ClearAllForwardings=yes`、`PermitLocalCommand=no` 與 `ForwardX11=no`，因為它的 session 執行自己的指令，也不需要轉發；加上 `Compression=no`，因為 Ferry 自己會用多個核心壓縮它送出的東西，`ssh` 只會再用一個核心重壓一次；`ssh -G` 沒有顯示你自己的 `ConnectTimeout` 時，再加上 `ConnectTimeout=10`。你自己的 master 若已經開著，它原本有沒有壓縮就維持原樣。
+- **Ferry 自己的 master 優先用 AES-GCM。** 一次傳輸送到一個 host 的一切都走同一條 SSH connection，兩端各由一個核心加密，而 OpenSSH 的第一選擇 `chacha20-poly1305@openssh.com` 在快的網路上會拖慢它：在不限速的模擬網路上，1 GiB 用它是 490 MB/s，用 `aes128-gcm@openssh.com` 是 963 MB/s。所以 client 把後者排到最前面，`ssh` 原本清單中其餘的接在後面，給沒有它的 host 用。只在以下條件都成立時才這麼做：master 是 Ferry 自己的；`ssh` 有這個演算法，而且它不在第一位；本機的處理器有 AES 指令；清單是 `ssh` 本來的那份，即 `ssh -F none -G` 所說的（最多等它 30 秒，等不到就不調整），所以你或系統的設定（例如發行版的 crypto policy）指定了 `Ciphers` 時，維持原樣。host 的處理器有沒有這些指令，登入之前無從得知：沒有的，例如某些小型 ARM 板子，可能反而較慢。
+- **走 master 的 `ssh` 絕不自己登入。** master 不在了，或拒絕開 session 時（例如超過 `sshd` 的 `MaxSessions`），`ssh` 會自己另開連線，用金鑰登入或詢問密碼：那是第二條連線，還可能到了另一台機器。你的設定寫 `ControlMaster yes` 時，`ssh` 更是從不共用 master。所以除了登入用的 `ssh -N`，每個 `ssh` 都加上 `ControlMaster=no`、`BatchMode=yes` 與 `PreferredAuthentications=none`，以及連不到任何地方的 `ProxyCommand=false`：它走 master，不然就立刻失敗。`ProxyCommand` 會取代 `ProxyJump`，也會讓 `CanonicalizeHostname` 失效，而這兩者都算在 `%C` 裡；所以 `ssh -G` 顯示有其中之一時，另外再給它 master 的 socket 路徑，即 `ssh -G` 以登入時的選項說出的那個。
 - **一個 host 上的一切都走它唯一的 SSH connection。** 一個 host 名稱可能通往好幾台機器，例如叢集在同一個名稱後面的幾個 login node，每開一條新的 SSH connection 都可能落在另一台：走第二條連線的 stream，可能到了 server 不在的機器。一個 master，以 `%C` 依 host、使用者與埠命名，持有唯一的一條 TCP 連線，所以 Ferry 執行的一切都到同一台。開好幾條的 `--ssh-connections` 在 2026-10-25 拿掉了；還帶著它的指令列會被拒絕，以 2 結束。
 - **先開啟 SSH connection，再啟動 server。** 如[概觀](overview.zh-TW.md#先求可靠再求速度)所要求，transport 先開啟 SSH connection：啟動 master，並等到它登入。直到那時，client 才在 host 唯一的 session 裡探測 host、視需要安裝 Ferry，並啟動 Ferry 的 monitor，由它啟動 server，因此登入之後再沒有任何事會要求登入。
 - **SSH connection 開啟時不執行任何工作。** transport 執行 `ssh -N`，它會登入並啟動 master，但不在 host 上執行任何東西。開啟它就只是登入；第一個 session、channel 與 stream，都是稍後在已登入的 master 上開啟的，不需要各自登入。有 `ControlPersist` 時，例如 Ferry 自己的 master，`ssh -N` 接著把 master 留在背景執行，自己結束。沒有時，你自己的 ControlMaster 可能就是如此，`ssh -N` 就是 master，transport 在整次執行期間持有它，否則 master 會隨第一個使用它的 `ssh` 一起結束；它一定隨 Ferry 結束，不論 Ferry 怎麼結束，`SIGTERM` 與 `SIGHUP` 也一樣，Ferry 會在結束前先結束它；只有 `SIGKILL` 會留下它，因為那時什麼都不會執行。master 已經在時，不論是你自己的，還是 Ferry 在保留時間內留下的，就照樣使用，不執行 `ssh -N`：有 master 時，`ssh -N` 會向它要一個 session，在 host 上啟動一個登入 shell。
 - **先安靜地登入，再到終端機。** client 先嘗試 `BatchMode=yes`，這在使用金鑰驗證或 master 仍存活時會成功；失敗了，再讓 `ssh` 在終端機中詢問。兩邊都在 host 上時，一個登入完才登入另一個，使提示絕不交錯，進度列也絕不會插進提示之中。
 - **SSH connection 無法開啟，準備就會失敗。** 登入失敗、需要終端機卻沒有終端機，或在登入期間按下 Ctrl-C，都會在傳輸開始前停止執行，沒有需要清理的東西，並說明原因，例如 `ferry: fatcat: the SSH connection needs a login, and there is no terminal to type it in`。
-- **它的 stream。** 一次傳輸有 K 條 stream，照往返時間需要，兩個 server 都被告知可以繼續、以及有幾條之後，由 client 建立：到 host 上的 server，每條是該 host 那條 SSH connection 上的一條 channel；到本機的 server，是一對 socket。每條先在標頭說出它的編號，連同它的 pipe 以什麼等級壓縮，server 收齊之後，它的 peer 才開始。
+- **它的 stream。** 一次傳輸有 K 條 stream，照往返時間需要，兩個 server 都被告知可以繼續、以及有幾條之後，由 client 建立：到 host 上的 server，每條是該 host 那條 SSH connection 上的一條 channel；到本機的 server，是一對 socket。每條先在標頭說出它的編號，連同它的 pipe 以什麼等級壓縮，server 收齊之後，它的 peer 才開始。加上 `--remote-join` 時條數較少，見下文。
 - **stream 連到它的 server，不經過 shell。** server 執行之後，它在 host 上私有目錄中的一個 Unix socket 等待，socket 以隨機的 token 命名，兩者都經由其 control connection 得知。在 host 上，stream 的一端是 SSH 轉發到該 socket 的 channel，就像 `ssh -W <socket>` 所開啟的：它不執行任何 shell，因此 shell 或它留在背景的程式印出的任何東西，都無法插進來。除非 SSH 不肯轉發到 socket，否則 server 不開任何埠；見下文。client 把 stream 建成一對 socket：一端是 channel 的輸入與輸出，另一端交給本機的 server，或成為另一台 host 那條 channel 的輸入與輸出，讓兩個 `ssh` 背對背接在一起。
 - **每個 server 先讀到的東西由 client 寫。** 在交出任何一端之前寫進去：直接連過去的 channel 寫一個表示直連的位元組，連到 port 的則寫它的秘密；標頭，說明它是哪一條 stream，以及它的 pipe 以什麼等級壓縮，或不壓；另一邊的 server 在本機時，再寫開頭標記。host 上的 server 回應直接連來、或經 port 連來的 channel 時寫開頭標記；所以 stream 每個方向正好一個開頭標記，讀它的 server 先跳到那裡。
-- **SSH 不肯轉發到 socket 時，改走 loopback 上的 port；什麼都不肯轉發時，用 `--remote-join`。** host 的 `sshd` 可以用 `AllowStreamLocalForwarding no` 禁止轉發到 socket，OpenSSH 6.7 以前的也做不到，但兩者都可能准許轉發到 port。因此 monitor 也在 loopback 上的一個 port 等待，並在 socket 旁一起說出它，附上 64 個十六進位數字的秘密；client 先試 socket，再試 port，第一條連得上的 channel 就決定了：monitor 關掉另一個，它啟動的 server 也只在連得上的那一種上等待。port 是 host 上任何人都連得到的，所以每條連到 port 的連線都先交出秘密，client 是經由第一個 session、或 server 的 control connection 得知的；交出別的、或 30 秒內什麼都不交的，會被放掉，同時最多等 16 條。兩者都連不上時，準備階段失敗，並說明可改用 `--remote-join`。加上它，每條連到 monitor 的 channel，以及 stream 的，都改在 host 上執行 `ferry server --join <token>`，它寫出開頭標記，並透過 socket 把自己的標準輸入與輸出交給 monitor 或 server。這樣的 channel 經由使用者的 shell 執行，只有 shell 在開頭標記之前印出的東西會被擋掉：shell 留在背景的程式仍可能寫進來。因此不會在未要求時自動這麼做，而且每條都要一個 session。加入的行程會留到它加入的對象用完它交出的東西，因為 sshd 在 session 的行程結束時會關掉 session 的輸入；所以 stream 在它的 pipe 都結束時結束，而不是等 channel 關閉，monitor 也會在被追蹤期間一直留著。
+- **SSH 不肯轉發到 socket 時，改走 loopback 上的 port；什麼都不肯轉發時，用 `--remote-join`。** host 的 `sshd` 可以用 `AllowStreamLocalForwarding no` 禁止轉發到 socket，OpenSSH 6.7 以前的也做不到，但兩者都可能准許轉發到 port。因此 monitor 也在 loopback 上的一個 port 等待，並在 socket 旁一起說出它，附上 64 個十六進位數字的秘密；client 先試 socket，再試 port，第一條連得上的 channel 就決定了：monitor 關掉另一個，它啟動的 server 也只在連得上的那一種上等待。port 是 host 上任何人都連得到的，所以每條連到 port 的連線都先交出秘密，client 是經由第一個 session、或 server 的 control connection 得知的；交出別的、或 30 秒內什麼都不交的，會被放掉，同時最多等 16 條。兩者都連不上時，準備階段失敗，並說明可改用 `--remote-join`。加上它，每條連到 monitor 的 channel，以及 stream 的，都改在 host 上執行 `ferry server --join <token>`，它寫出開頭標記，並透過 socket 把自己的標準輸入與輸出交給 monitor 或 server。這樣的 channel 經由使用者的 shell 執行，只有 shell 在開頭標記之前印出的東西會被擋掉：shell 留在背景的程式仍可能寫進來。因此不會在未要求時自動這麼做，而且每條都要一個 session，而 `sshd` 預設只讓一條連線有 10 個，即 `MaxSessions`。第一個 session、連結與一個 server 佔三個，watch 的 watcher 再佔一個，你自己的 ControlMaster 上還可能有你開著的 shell。所以這時一次傳輸最多四條 stream；兩邊都是 host 時兩條，兩個名稱其實是同一條 SSH connection 時一條。`sshd` 放行的比較少，或有一條在沉默的時間內沒啟動時，傳輸就用啟動了的那幾條繼續：一邊在本機時，stream 的 channel 先啟動，才告訴 server 有幾條，由 client 讀掉每條的開頭標記，再重新寫一次。一條都沒有時，準備階段失敗，並說出 `MaxSessions`。兩邊都是 host 時，每條 channel 的輸出就是另一條的輸入，client 讀不到標記，任何一條被拒絕，或沉默的時間內沒接通，傳輸就失敗。加入的行程會留到它加入的對象用完它交出的東西，因為 sshd 在 session 的行程結束時會關掉 session 的輸入；所以 stream 在它的 pipe 都結束時結束，而不是等 channel 關閉，monitor 也會在被追蹤期間一直留著。
 - **stream 的讀取端只判斷它的 pipe 的結束。** 上面每條 pipe 都結束之前就到了盡頭的 stream 算斷：讀取端在它是 socket 時從兩個方向關掉它，讓另一端也看到它斷了，讀它的 peer 因此失敗，傳輸也跟著失敗。stream 上沒有任何東西說對方還在，它的沉默也不會讓它斷：host 在不在，由 monitor 說，看心跳，也看 server 告訴它們的 stream 送來了什麼。心跳的 30 秒，以及第一個 session 的，是連線上僅有的計時器，此外只有 client 登入時自己的，即等一個不回應的 master 的 30 秒，還有 monitor 與 server 給連到其 socket 或 port 的連線送來第一個東西的 30 秒。
 - **SSH connection 攜帶了多少，會告訴儀表板。** 每個 server 每秒說一次 stream 雙向送收了多少；client 把它顯示為該 host 那條 SSH connection 在[儀表板](dashboard.zh-TW.md#顯示內容)上的速率，並把多久前從 host 那裡收到任何東西（心跳至少每 5 秒一次）顯示為「heard」。收到了東西，最多每 100 ms 告訴 client 的 monitor 一次，因為 monitor 判斷的是秒級的沉默：每個封包都告訴的話，dry run 每列一條路徑就是一個事件，20 萬條路徑的遠端 dry run 多用 7% 到 12% 的 CPU。
 
@@ -202,9 +227,10 @@ watcher 怎麼監看：
 - **每個等待都在一個 Scope 裡。** monitor 持有一棵 Scope 樹：在 client 上，是傳輸，底下每個 host，每個 host 底下是它的連結、它的 server，以及承載它們連線的東西；本機的 server 直接掛在傳輸底下。每個等待，不論是等連線、listener 還是行程，都在其中一個裡，等到的東西來了，或它的 Scope 結束了，就返回，例如 host 失去連線時它的 Scope 結束：所以 host 不在之後，沒有任何東西還在等它，也沒有等待需要自己的時間。
 - **watch 分成一輪一輪。** 在 client 上，watch 的根仍然是傳輸，但一輪的每個 server 都做完、它的結束已知、底下的東西（例如它的 stream 的 carrier）都結束時，結束的是這一輪，不是傳輸：這些東西各自以「做完」結束，和傳輸結束時一樣，然後放掉，所以跑上好幾天的 watch 留著的只有正在執行的東西。host 都留著，連結也還在。watcher 不屬於任何一輪；它沒有 stream 可斷，所以不論 watch 怎麼結束，都會被告知結束。某一輪失敗，watch 就失敗，和傳輸失敗一樣。host 的 monitor 在它啟動的行程結束後就放掉它。
 - **連線就是 wire。** 只有 transport 握著連線的描述元，其他地方都以 **wire** 讀寫它，它的等待都在它的 Scope 裡：先是原始的位元組，例如 shell 印的東西、start mark、握手、port 的秘密；ready 之後，是它的 pipe 的 frame。它的兩端不阻塞；host 的 monitor 把一條交給它啟動的程式時，先改回阻塞，自己不留任何讀寫得了的東西。所以「連線上的每個等待都在它的 Scope 結束時返回」由型別保證；等連線進來（在 listener 上）、等行程（由它的觀察者）也一樣。不經 wire 的寫只有兩處：host 的 monitor 在第一個 session 的輸出上說出 socket 在哪裡的那幾行，是阻塞的寫，因為那個輸出和使用者的 shell 留在背景的程式共用，設成不阻塞，它們的寫入就會失敗；以及 `ferry build-id`，它像一般程式一樣印出幾十個位元組，只有 `--remote-sudo` 的檢查時，那才是一條 channel。兩者都只寫一次，最多幾百個位元組，失去連線時由啟動它的收拾。
-- **一個沉默的值。** 會結束東西的時間只有三個，都是設計裡唯一的沉默，30 秒：host 沉默多久算失去連線；心跳出現之前的等待最多多久，例如 monitor 等被追蹤、一條連線說出它是什麼；以及失去連線的 host 給它啟動的東西的寬限。其他的時間只影響顯示，或怎麼解讀按鍵：等超過一秒就說出來，3 秒內的第二次 Ctrl-C 才強制，60 秒沒有進展就說出每個 thread 在哪裡。登入有 `ssh` 自己的限制，等一個不回應的 ControlMaster 30 秒。等網路上的第三方，有它進展的下限：以 `curl` 下載，10 秒連不上、或 30 秒都低於 1 KiB/s 就放棄；以 `wget`，30 秒沒有動靜就放棄。等一個人不計時，見下面。
+- **一個沉默的值。** 會結束東西的時間只有三個，都是設計裡唯一的沉默，30 秒：host 沉默多久算失去連線；心跳出現之前的等待最多多久，例如 monitor 等被追蹤、一條連線說出它是什麼、一條 channel 接通；以及失去連線的 host 給它啟動的東西的寬限。其他的時間只影響顯示，或怎麼解讀按鍵：等超過一秒就說出來，3 秒內的第二次 Ctrl-C 才強制，60 秒沒有進展就說出每個 thread 在哪裡。登入有 `ssh` 自己的限制，等一個不回應的 ControlMaster 30 秒。等網路上的第三方，有它進展的下限：以 `curl` 下載，10 秒連不上、或 30 秒都低於 1 KiB/s 就放棄；不論用哪個工具，20 秒什麼都沒來就放棄，是沉默的三分之二，因為那段時間 session 聽不到 client 的其他東西，不放棄的話 session 會先結束。session 結束，或 client 不在了，下載也跟著結束，什麼都不留下。等一個人不計時，見下面。
 - **一個 host 的 Liveness。** 在 client 上，一個 host 在不在，一次只由一個來源說：登入時，是 `ssh` 自己的限制；接著是第一個 session 說的每一行，其中每 5 秒一行 `alive`；再來是連結上的心跳，以及從那個 host 來的其他任何東西：server 的 control connection 上的任何東西，或 server 每秒說的、它的 stream 從那裡送來的東西。30 秒沒有聲音，host 就算失去連線：傳輸失敗，並說出來，例如 `nothing came from fatcat for 30 s`，之後不再等那個 host 的任何東西。傳輸因為別處失敗而正在結束時也一樣，因為還在等的 host 上的東西要經它的連線來；直到那裡的一切都做完、它的連結依序關上為止。第一個 session 的腳本同樣每 5 秒聽到 client 一次，30 秒沒聽到就結束整個 session；host 的 monitor 則聽連結上的心跳，以及它的 server 的 stream 從 client 那側送來的東西，那由每個 server 每秒在它的生命線上以一行加了標記的行告訴它。心跳和資料共用 SSH connection 那一條 TCP，排在資料後面：在慢的、或掉過包的連線上，會晚好幾秒（2026-10-26 量的），那段時間由送來的資料代替它。「停」與 host 的回報也一樣：在慢的連線上，可能晚好幾秒才到。
 - **server 是 worker。** server 沒有心跳，也沒有 Scope 樹：它的等待都在一個沒有人結束的 Scope 裡，因為 server 是整個結束的：它在被告知停下時結束（control connection 關閉，或收到 `SIGTERM`），在它的 monitor 不在了時結束，或在做完時結束。它的 monitor 把它的標準錯誤給它當**生命線**：一對 socket 的一端，另一端由 monitor 握著，並讀走 server 在那裡說的話。server 等它變成可讀，而這只在 monitor 不在了時才會發生，不論 monitor 怎麼結束，`kill -9` 也一樣；server 接著就像收到 `SIGTERM` 一樣停下。標準錯誤是 `sudo` 會保留的，所以生命線在 `--remote-sudo` 時照樣有效；`sudo` 自己在中間夾一個管道時，例如開了 I/O 記錄，server 看得出來，會說它的生命線不可靠。
+- **channel 接不通，傳輸就失敗。** 要承載 channel 的 `ssh` 可能結束，例如 `sshd` 不肯開；也可能一直等，例如 ControlMaster、或它在 host 上執行的東西不再回應時。連結與 control connection 的開頭標記由 client 自己等，最多等一個沉默。stream 的接到 server，server 等它的 stream 時沒有自己的時間，也沒有東西會斷；所以每個 server 在 control connection 上說出它的 stream 何時都到了，以及每條何時都開始了，後者表示另一個 server 也有了。client 還沒聽到其中之一說某個 server 的 stream 到了，接到它的 stream 的 channel 就結束，或一個沉默之內沒接通時，client 會問那個 server，缺了任何一條它就會說：這時傳輸失敗，並說出是哪一條 channel，不論看到 stream 結束的另一個 server 先說了什麼。單憑 channel 結束不能下結論，因為它和 server 說的話走不同的路：很小的傳輸可能已經做完、channel 也結束了，被耽擱的 client 才讀到第一句。還沒有 stream 的 server，在傳輸結束時會被告知結束，和 watcher 一樣。還沒接通的 channel，不論傳輸為什麼結束都直接砍掉：它沒有任何會遺失的東西。唯一的例外是一邊在本機、又加上 `--remote-join` 時的 stream，它是一個 session，`sshd` 可能因 `MaxSessions` 而拒絕：由 client 自己等它的開頭標記，只要有一條啟動了，傳輸就不靠沒啟動的那些繼續；從那時起，它和其他的一樣。
 - **看得到的就等。** 被暫停的 server，例如被 Ctrl-Z 或 `SIGSTOP`，會被說出來並等它：它繼續，傳輸就繼續。等超過一秒的，都會說出來，連同它從外面看起來怎樣。只有失去連線的 host，那裡已沒有人看得到，才在 `SIGTERM` 之後給它啟動的東西 30 秒，砍掉剩下的，然後結束；client 也不再等它的任何東西。
 - **各自的 process group。** 每個經過 master 的 `ssh`，以及本機的每個 server，都在自己的 process group 裡執行，所以終端機的 Ctrl-C 只到 client，由它決定每個怎麼結束。登入用的 `ssh` 留在終端機的 process group，好在那裡讀密碼或 OTP。
 
@@ -213,7 +239,7 @@ watcher 怎麼監看：
 - **每條連線各自帶 keepalive，帶不了的階段各加時限**，即 2026-10-26 之前的做法。連線之間互不牽連；但時限散在十幾處，每多一種連線或一個階段，都得記得補一個：有些就漏了，在一條無聲斷掉的連線上一直等下去。
 - **每個行程一個 monitor。** 每個 server 有自己的 Scope 樹與心跳。改成每個地方一個，server 是它的 worker，少一層。
 - **host 的 monitor 啟動的東西不依賴它**，即 2026-10-26 之前 launcher 的原則。失去連線時留在 host 上執行的東西就一直留著；monitor 停下它啟動的東西，才收拾得掉。
-- **monitor 出現之前，讓 host 盡量不等 client。** client 在第一個腳本裡就給 host 決定所需的一切，由 host 自己下載、安裝、成為 monitor，只有上傳時才等。省下的是幾個來回，到 nano4 每個約 40 ms，相對那裡一個 session 的 1 到 2 秒很小；上傳仍要靠兩個方向的心跳；而且沒有 `--yes` 時，會改變何時問使用者。要啟動更快，可以和健康分開來做。
+- **monitor 出現之前，讓 host 盡量不等 client。** client 在第一個腳本裡就給 host 決定所需的一切，由 host 自己下載、安裝、成為 monitor，只有上傳時才等。省下的是幾個來回，到 nano4 每個約 40 ms，相對那裡一個 session 的 1 到 2 秒很小；上傳仍要靠兩個方向的心跳；而且沒有 `--yes` 時，會改變何時問使用者。要啟動更快，可以和健康分開來做。其中只有最後一步在 2027-01-02 做了，而且只在不必問、也不必安裝時：傳輸唯一的 host 已有這個 build，就不等 client，自己成為 monitor。
 - **生命線不用標準錯誤。** 另一個描述元，例如 3 號，會被 `sudo` 的 `closefrom` 關掉，它的 `-C` 要 sudoers 設了 `closefrom_override` 才能用。Linux 的 `PR_SET_PDEATHSIG` 在 `sudo` 這個 setuid 程式啟動時就被清掉，macOS 也沒有。管道在 macOS 上沒辦法安靜地等：讀端不在了，只告訴等著寫的一方，而等寫的一方平常就一直被叫醒。
 - **client 攔下 Ctrl-Z**，停下之前先叫每個 host 的 monitor 不要判斷它的沉默。這樣停住時，若連線無聲斷掉，host 上它啟動的東西就沒有人結束。所以 client 停住超過 30 秒，傳輸就失敗，和 rsync 不同，rsync 預設沒有逾時。
 
@@ -227,7 +253,7 @@ watcher 怎麼監看：
 | client 被砍掉，例如 `kill -9` | client 裡什麼都不再執行：本機的 server 發現它們的生命線斷了；每個 host 的 monitor 發現連結結束或沉默，停下它啟動的東西，然後結束。 |
 | Ctrl-Z | 只停住 client：host 不再聽到它的心跳，30 秒後把它當成不在了。 |
 
-問使用者的問題，例如要不要在 host 上安裝、要不要同步進家目錄，不論多久都等，但第一次 Ctrl-C、`SIGTERM` 或 `SIGHUP` 就結束。
+問使用者的問題，例如要不要在 host 上安裝、要不要同步進家目錄、`sudo` 的密碼，不論多久都等，但第一次 Ctrl-C、`SIGTERM` 或 `SIGHUP` 就結束；登入的每一步也一樣：讀你的 SSH 設定、問 ControlMaster 在不在，以及在終端機裡問你的 `ssh`。之後不再問任何東西，終端機的回顯也會恢復。
 
 ### 使用者看到的
 
@@ -278,7 +304,7 @@ Ferry 的每個 thread 都以它的角色命名，讓作業系統看得出是哪
 - **dev build 從原始碼安裝**，如同 File Peeker。dev build 沒有可下載的 release，因此 client 上傳編譯它所用的原始碼，由 host 建置。build 以該原始碼的雜湊識別。host 需要 Rust 工具鏈。建出的執行檔要表明自己就是那個 build 才會安裝：沒有完整送達的原始碼會建出別的 build。同一個 host 上一次只有一個 dev 安裝在建置，因為它們共用原始碼與 target 目錄；其他的會等待。
 - **client 在 host 上首次安裝前會先詢問。** 之後在同一個 host 上安裝較新的版本時不會詢問。沒有終端機時，client 只在指定 `--yes` 時安裝。
 - **Ferry 絕不碰 host 的 `PATH`。** 它執行自己安裝的 build，即使 `PATH` 上有另一個 `ferry`。
-- **舊的 build 會被移除。** host 保留最近使用的三個 build。每次使用一個 build，以及每次安裝，都會以修改時間把它的目錄標記為已使用，並移除超過三個的其餘 build；最近一小時內用過的除外，因為另一個 client 可能剛探測到它，正要啟動它。使用時間由 `find -mmin` 判斷；host 上沒有它時（例如某些容器映像），無從得知使用時間，就只保留三個，其餘都移除，舊的 build 才不會一直累積。
+- **舊的 build 會被移除。** host 保留最近使用的三個 build。每次使用一個 build，以及每次安裝，都會以修改時間把它的目錄標記為已使用，並移除超過三個的其餘 build；最近一小時內用過的除外，因為另一個 client 可能剛探測到它，正要啟動它。monitor 每 10 分鐘把自己執行的 build 標記為已使用，因為 watch 或很久的傳輸，過了一小時還會從它啟動 server；但不是 build 的目錄絕不標記，例如 `--remote-ferry` 指定的是你自己的程式時。使用時間由 `find -mmin` 判斷；host 上沒有它時（例如某些容器映像），無從得知使用時間，就只保留三個，其餘都移除，舊的 build 才不會一直累積。
 - **release 由 CI 建置。** release 工作流程在 tag `v<version>` 上執行，該 tag 必須是 `Cargo.toml` 中的版本；它在與各平台架構相同的 runner 上建置並測試每個平台：Linux（靜態 musl）與 macOS，各有 x86_64 與 aarch64。它把每個執行檔以未壓縮的 `ferry-<version>-<target>` 發布，並附上它們的 `SHA256SUMS`，以及一個寫入了版本號的 `install.sh`，它會下載、檢查並安裝符合所在機器的執行檔。`curl -fsSL <repository>/releases/latest/download/install.sh | sh` 執行的就是最新 release 的這個腳本。
 
 **提議。**

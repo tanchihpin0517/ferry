@@ -29,6 +29,7 @@ use super::ask::confirm;
 use super::place::{Place, Places};
 use super::probe;
 use crate::build_info::{self, PROFILE, Profile};
+use crate::monitor::Timing;
 use crate::progress::size;
 use crate::remote::release;
 use crate::remote::shell::{one_line, quote};
@@ -304,26 +305,74 @@ ferry_become "$dir/bin/$build/ferry" monitor --tag "$tag"
 /// as `<host_dir>/bin/<build>/ferry`, once it runs there and says it is
 /// `build`; then says how that went, and goes on to the session's next
 /// command. A download that fails, or that is not what it should be, says
-/// why, and leaves nothing behind. It may wait 10 s for a connection, and
-/// gives up once it gets less than 1 KiB a second for 30 s.
-fn download_script(host_dir: &str, build: &str, url: &str, sha256: &str) -> String {
+/// why, and leaves nothing behind. With `curl`, it may wait 10 s for a
+/// connection, and gives up once it gets less than 1 KiB a second for 30 s;
+/// and either tool is given up on once nothing came for `quiet` seconds.
+/// `wget` by itself goes on longer, GNU's trying twenty times, as where a
+/// firewall drops what goes out; and the session, which takes a download
+/// that grows for word from the client, would be given up on first, with
+/// nothing left to upload to. Nor does a session that ends meanwhile leave
+/// anything of the download, or let it go on: one told to end, as by its
+/// watchdog, at any time until nothing of the download is left to remove, as
+/// the watchdog tells every process of the session, and `wget` may end of it,
+/// and the script go on, before the shell is told; or one whose client is
+/// gone, as on a Ctrl-C, whose heartbeat then ended, as no one reads what it
+/// says.
+fn download_script(host_dir: &str, build: &str, url: &str, sha256: &str, quiet: u64) -> String {
     format!(
         r#"dir={dir}
 build={build}
 tmp="$dir/bin/$build/ferry.new.$$"
 why=
+fetching=
+guarding=
+ferry_dropped() {{
+    trap '' HUP INT TERM PIPE
+    if [ -n "$fetching" ]; then ferry_stop "$fetching"; fi
+    if [ -n "$guarding" ]; then ferry_stop "$guarding"; fi
+    rm -f "$tmp" "$tmp.said" "$tmp.quiet"
+    ferry_end
+    exit 1
+}}
 if mkdir -p "$dir/bin/$build"; then
     ferry_watch "$tmp"
+    trap 'fetching=$!; ferry_dropped' HUP INT TERM PIPE
     if command -v curl >/dev/null 2>&1; then
         curl --fail --silent --show-error --location --proto-redir =https \
             --connect-timeout 10 --speed-limit 1024 --speed-time 30 \
-            --output "$tmp" {url} 2>"$tmp.said"
+            --output "$tmp" {url} 2>"$tmp.said" &
     else
-        wget -q -T 30 -O "$tmp" {url} 2>"$tmp.said"
+        wget -q -T 30 -O "$tmp" {url} 2>"$tmp.said" &
     fi
+    fetching=$!
+    trap 'ferry_dropped' HUP INT TERM PIPE
+    (
+        had=
+        quiet=0
+        while [ $quiet -lt {quiet} ]; do
+            sleep 1
+            kill -0 "$fetching" || exit 0
+            if [ -n "$ferry_alive" ] && ! kill -0 "$ferry_alive"; then
+                kill "$fetching"
+                exit 0
+            fi
+            have=$(wc -c < "$tmp")
+            if [ "$have" = "$had" ]; then quiet=$((quiet + 1)); else quiet=0; fi
+            had=$have
+        done
+        : > "$tmp.quiet"
+        kill "$fetching"
+    ) >/dev/null 2>&1 &
+    guarding=$!
+    wait "$fetching" 2>/dev/null
     fetched=$?
+    fetching=
+    ferry_stop "$guarding"
+    guarding=
     ferry_unwatch
-    if [ $fetched -ne 0 ]; then
+    if [ $fetched -ne 0 ] && [ -e "$tmp.quiet" ]; then
+        why="could not download Ferry: nothing came for {quiet} s"
+    elif [ $fetched -ne 0 ]; then
         why=$(head -c 300 "$tmp.said" | tr '\n' ' ')
         why="could not download Ferry: ${{why:-it failed}}"
     elif command -v sha256sum >/dev/null 2>&1; then
@@ -344,15 +393,17 @@ if mkdir -p "$dir/bin/$build"; then
 else
     why="could not create $dir/bin/$build"
 fi
-rm -f "$tmp.said"
+rm -f "$tmp.said" "$tmp.quiet"
 if [ -z "$why" ] && mv -f "$tmp" "$dir/bin/$build/ferry"; then
     {{
 {keep_recent}    }} >/dev/null 2>&1
-    say {LINE} installed
+    why=installed
 else
     rm -f "$tmp"
-    say {LINE} "failed=${{why:-could not put Ferry in place}}"
+    why="failed=${{why:-could not put Ferry in place}}"
 fi
+trap - HUP INT TERM PIPE
+say {LINE} "$why"
 finish
 "#,
         dir = quote(host_dir),
@@ -375,7 +426,11 @@ fn download(
     let (url, sha256) = release::for_host(target)?;
     let host = session.place().to_owned();
     let _shown = status::show(format!("downloading Ferry on {host}"));
-    session.send(&one_line(&download_script(host_dir, build, &url, &sha256)))?;
+    // Given up on well before the session would be, for its silence.
+    let quiet = (Timing::wanted().silence * 2 / 3).as_secs();
+    session.send(&one_line(&download_script(
+        host_dir, build, &url, &sha256, quiet,
+    )))?;
     installed(session, &host)
 }
 
@@ -813,6 +868,188 @@ mod tests {
         );
     }
 
+    /// A session by `sh`, as on a host, in `temp`, whose silence is
+    /// `silence` seconds, that downloads to `host_dir` with `wget`, whose
+    /// connections out go unanswered, and gives that up once nothing came
+    /// for `quiet` seconds. Its input stays open, as where the client is
+    /// there; and it is in a process group of its own, which its watchdog
+    /// ends. A program a test put in `bin` of `temp` is run as it is.
+    fn download_that_hangs(
+        temp: &Path,
+        host_dir: &Path,
+        quiet: u64,
+        silence: u64,
+    ) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let bin = temp.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // All the host has: no `curl`.
+        for tool in [
+            "sh", "cat", "chmod", "cut", "find", "head", "id", "ls", "mkdir", "mv", "printf", "rm",
+            "rmdir", "sleep", "tail", "touch", "tr", "wc",
+        ] {
+            let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|directory| directory.join(tool))
+                .find(|path| path.exists())
+                .unwrap();
+            if !bin.join(tool).exists() {
+                std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+            }
+        }
+        // It holds the session's output as long as it runs.
+        let wget = bin.join("wget");
+        if !wget.exists() {
+            fs::write(
+                &wget,
+                "#!/bin/sh\nwhile [ \"$1\" != -O ]; do shift; done\n\
+                 echo $$ > \"$FETCHING\"\nprintf some > \"$2\"\nexec sleep 60\n",
+            )
+            .unwrap();
+            fs::set_permissions(&wget, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = download_script(
+            host_dir.to_str().unwrap(),
+            "0.1.0",
+            "https://example.invalid/ferry",
+            "none",
+            quiet,
+        );
+        let session = format!(
+            "{}{}{script}ferry_end\n",
+            start::framing(TAG),
+            start::heartbeat(1, silence)
+        );
+        fs::create_dir(temp.join("tmp")).unwrap();
+        Command::new("sh")
+            .arg("-c")
+            .arg(session)
+            .env("PATH", &bin)
+            .env("TMPDIR", temp.join("tmp"))
+            .env("FETCHING", temp.join("fetching"))
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// The names in `directory`.
+    fn names(directory: &Path) -> Vec<std::ffi::OsString> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    /// Told to end at any time of a download, as by its watchdog, which tells
+    /// every process of the session, a session leaves nothing: here as its
+    /// shell reads why `wget`, which ended first, did.
+    #[test]
+    fn a_session_told_to_end_once_its_download_failed_leaves_nothing() {
+        let path = std::env::var_os("PATH").unwrap();
+        for shell in ["sh", "bash", "dash", "zsh"] {
+            let Some(shell) = std::env::split_paths(&path)
+                .map(|directory| directory.join(shell))
+                .find(|path| path.exists())
+            else {
+                continue;
+            };
+            let temp = tempfile::tempdir().unwrap();
+            let host_dir = temp.path().join("hosts/abc");
+            let bin = temp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            std::os::unix::fs::symlink(&shell, bin.join("sh")).unwrap();
+            for (name, body) in [
+                (
+                    "wget",
+                    "while [ \"$1\" != -O ]; do shift; done; \
+                     echo some > \"$2\"; echo why >&2; exit 4",
+                ),
+                ("head", "kill -TERM 0"),
+            ] {
+                let program = bin.join(name);
+                fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut child = download_that_hangs(temp.path(), &host_dir, 60, 60);
+            let input = child.stdin.take();
+            let output = child.wait_with_output().unwrap();
+            drop(input);
+            let shell = shell.display();
+            assert_eq!(names(&host_dir.join("bin/0.1.0")), [""; 0], "{shell}");
+            assert_eq!(names(&temp.path().join("tmp")), [""; 0], "{shell}");
+            assert_eq!(output.status.code(), Some(1), "{shell}");
+        }
+    }
+
+    /// A host with `wget` alone, whose connections out go unanswered, gives
+    /// its download up before its session is given up on, which hears nothing
+    /// from the client meanwhile, and says why, for the client to upload.
+    #[test]
+    fn a_download_that_hangs_is_given_up_on_within_the_silence() {
+        let temp = tempfile::tempdir().unwrap();
+        let host_dir = temp.path().join("hosts/abc");
+        let started = std::time::Instant::now();
+        let mut child = download_that_hangs(temp.path(), &host_dir, 3, 6);
+        let input = child.stdin.take();
+        // Its output ends once all that held it ended, `wget` too.
+        let output = child.wait_with_output().unwrap();
+        drop(input);
+        assert!(output.status.success(), "{}", output.status);
+        assert_eq!(
+            said_of_install(&output).as_deref(),
+            Some("failed=could not download Ferry: nothing came for 3 s")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(names(&host_dir.join("bin/0.1.0")), [""; 0]);
+        assert_eq!(names(&temp.path().join("tmp")), [""; 0]);
+    }
+
+    /// A session that ends as it downloads, by its watchdog once nothing
+    /// comes from the client, told to on its own, or as the client is gone,
+    /// leaves neither the download running nor a file of it, or of its own.
+    #[test]
+    fn a_session_that_ends_as_it_downloads_leaves_nothing() {
+        use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+        for way in ["silent", "told", "gone"] {
+            let temp = tempfile::tempdir().unwrap();
+            let host_dir = temp.path().join("hosts/abc");
+            let started = std::time::Instant::now();
+            let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+                while !done() {
+                    let waited = started.elapsed();
+                    assert!(waited < std::time::Duration::from_secs(20), "{way}: {what}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+            let silence = if way == "silent" { 3 } else { 60 };
+            let mut child = download_that_hangs(temp.path(), &host_dir, 60, silence);
+            let mut ends = Some((child.stdin.take(), child.stdout.take()));
+            let builds = host_dir.join("bin/0.1.0");
+            let partial = builds.join(format!("ferry.new.{}", child.id()));
+            until("the download starts", &mut || partial.exists());
+            let fetching = fs::read_to_string(temp.path().join("fetching")).unwrap();
+            let fetching = Pid::from_raw(fetching.trim().parse().unwrap()).unwrap();
+            match way {
+                "told" => kill_process(Pid::from_child(&child), Signal::TERM).unwrap(),
+                "gone" => ends = None,
+                _ => {}
+            }
+            until("the session ends", &mut || {
+                child.try_wait().unwrap().is_some()
+            });
+            until("the download ends", &mut || {
+                test_kill_process(fetching).is_err()
+            });
+            assert_eq!(names(&builds), [""; 0], "{way}");
+            // Its watchdog sees to it, where the session could not.
+            until("its directory goes", &mut || {
+                names(&temp.path().join("tmp")).is_empty()
+            });
+            drop(ends);
+        }
+    }
+
     /// Runs the download script here, for `build`, with a fake `curl` that
     /// copies the file a `file://` URL names, or fails as `fails` says, and
     /// the checksum of `declared`.
@@ -849,6 +1086,7 @@ mod tests {
                 build,
                 &url,
                 &sha256,
+                20,
             )))
             .env(
                 "PATH",

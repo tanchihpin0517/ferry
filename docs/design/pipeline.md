@@ -101,7 +101,7 @@ events made up, it takes 200,000 small files, from their comparison to
 their names, in 0.13 s of its own time. The peers write their
 [pipes](architecture.md#transport), and the transport sends them over the
 streams the client made between the two servers, as many as the round trip
-to the farthest host needs, one for each 15 ms of it, up to eight, a pump
+to the farthest host needs, one for each 2 ms of it, up to eight, a pump
 for each: the first carries every pipe, and the data's chunks go on any;
 the other side reads each stream, a thread for each, which never waits for
 a peer, and puts the data's chunks back in order. A pipe that ends without
@@ -272,7 +272,8 @@ number in the figure's second phase.
   same way, each within the same bound: on the Source, the subdirectories
   still to list, those sent and not listed yet, and the entries sent and not
   said compared; on the Destination, its listing, the names of its
-  subdirectories, what `sync` deletes in it, its batches held for `sync`,
+  subdirectories, what `sync` deletes in it, what a dry run lists of the
+  directories in its entries' way, its batches held for `sync`,
   what the check keeps of those it announced, and what the decider is to
   know of them; see [Compare](#2-compare). Records kept in the order of
   their keys are found by key reading one block, the block last read kept,
@@ -558,11 +559,23 @@ the [figure in Scan](#1-scan).
   directory and of the extras a run would keep, are the stat threads'; so
   is going into each directory a run of `sync` would delete, and each a
   run would replace, to count what it holds, a level at a time, as the
-  deleters would go, but deleting nothing.
+  deleters would go, but deleting nothing. What keeps a directory from
+  going, as what the rules leave out in it, is found there by the same rules
+  as a run's deletion, and given to the decider as the same error, which so
+  says the same of it, warns, fails or stops, as in a run; only then is the
+  directory gone through once more, in order, for what in it would go, which
+  is listed instead. That is sorted, and held, past the bound on disk, which
+  a run, deleting in no order, has no need of: a dry run that cannot so keep
+  it stops, as whatever cannot be kept on disk does. A mount point to be
+  deleted, without `-x`, is not looked for: the run finds it busy, and
+  rsync's dry run does not say so either. An entry in whose way it is fails as one that could not
+  be compared does, and so does, for `copy`, one in whose way a directory
+  with anything in it is.
   A batch's files are asked for as the decider takes it, where the
   comparison found its directory, and take their names once the batch is
   made. It takes no more batches while 100,000 files it asked for have not
-  come, nor while the batches with the makers hold 100,000 entries: the
+  come, nor been said not to, as those the Source could not open, nor while
+  the batches with the makers hold 100,000 entries: the
   comparison waits for it, and the scan for the manifest's window. A first
   copy of a million empty files in one directory took the Destination 174
   to 188 MiB at its peak, where it took 710 to 759 MiB when all of a
@@ -603,7 +616,18 @@ the [figure in Scan](#1-scan).
   read's worth for each directory being emptied, and one deleter at a time
   deletes in a directory. One found not empty once emptied, as a
   filesystem may skip names while others are deleted, is read again from
-  its start, as long as the pass before read some names. Deleting a
+  its start, as long as the pass before read some names. What cannot be
+  deleted stays, with the directories that hold it, as what the rules keep
+  does, and the rest is deleted all the same, as rsync's is: each extra
+  fails once, by the first such path and how many more there are. Only
+  what stops the transfer stops the deletion too. What cannot be looked at,
+  to tell whether the rules, `-x`, or the Source's root keep it, is not
+  deleted, and fails so: a `stat` that failed once, with `EIO`, was taken to
+  say that it was no directory, or on no other filesystem, and a directory
+  the rules keep, or a mount point's files, went, with no word and an exit
+  status of 0. A directory is looked at again as it is opened, by its
+  descriptor, as another may have taken its name, or been mounted there,
+  since. Deleting a
   directory of two million empty files and 200,000 directories of one each
   took the Destination 142 to 164 MiB, where it took 394 to 396 MiB with
   each directory read whole, in as long; of the two million files alone,
@@ -632,6 +656,8 @@ the [figure in Scan](#1-scan).
   directory that is the Source's root, and no deletion removes one of them,
   at any depth: either stops the transfer, as a mount that puts one root
   inside the other would otherwise have the Destination delete the Source.
+  One that cannot be told not to be the Source's root is not gone into
+  either, and fails.
 - **Quick check.** A file with the same size and mtime is skipped, as in
   rsync's quick check. mtimes are compared in whole seconds by default, as
   rsync does, so that filesystems and tools that keep coarser times do not
@@ -1009,7 +1035,14 @@ it is deleted; such a directory is finished whatever else changes in it, so
 that it ends with the Source's permissions. Once the Destination stops, no
 directory more is finished; should the transfer fail before one is, or an
 extra one not be deleted after all, it is given back the permissions it
-had. What the
+had. So it is when the process is interrupted: each directory let into is
+registered as it is, as a temporary file is as it is made, and what ends
+the process first removes the temporary files, then gives the permissions
+back, the deepest directory first, as after them nothing more could be
+removed. Another directory come to its path meanwhile, as its device and
+inode tell, is left as it is, either way. A transfer that fails as the process is interrupted undoes either
+before that, or leaves it to that: never one while the other is under way.
+Only a process killed outright leaves them as they are. What the
 Destination keeps of directories so stays as small as the directories
 announced and not ended yet, and those with files still to write. For `ferry sync`, what the Source does not have was deleted already,
 a directory at a time, as each was compared. Last, it reports the summary to

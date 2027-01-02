@@ -11,7 +11,8 @@
 //! as the core says. One thread drives the core, in turn with time, so that
 //! a host whose Liveness says it is lost is found so whatever else waits.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +47,12 @@ enum Event {
     Listening(Key),
     HeardAll(Key),
     Lose(Key, Lost),
+    Through(Key),
+    Carries(Key),
+    Joined(Key),
+    Started(Key),
+    Lacks(Key),
+    NotStarted(Key),
     Done(Key),
     Failed(Key, String),
     Ended(Key, ExitStatus),
@@ -53,6 +60,7 @@ enum Event {
     Resumed(Key),
     OnClose(Key, Arc<dyn Fn() + Send + Sync>),
     OnStop(Key, Arc<dyn Fn() + Send + Sync>),
+    OnAsk(Key, Arc<dyn Fn() + Send + Sync>),
     OnLook(Key, Arc<dyn Fn() + Send + Sync>),
     Look(Key),
     Looked(Key, Outside),
@@ -324,6 +332,39 @@ impl Node {
         self.send(Event::Lose(self.key, how));
     }
 
+    /// The channel got through: what listens at its far end answered.
+    pub fn through(&self) {
+        self.send(Event::Through(self.key));
+    }
+
+    /// The channel got through, and carries a stream from now on; see
+    /// [`Core::carries`](super::Core::carries).
+    pub fn carries(&self) {
+        self.send(Event::Carries(self.key));
+    }
+
+    /// The worker said its streams are there.
+    pub fn joined(&self) {
+        self.send(Event::Joined(self.key));
+    }
+
+    /// The worker said its streams started: the server at their other end
+    /// has them too.
+    pub fn started(&self) {
+        self.send(Event::Started(self.key));
+    }
+
+    /// The worker said, asked, that its streams did not all come.
+    pub fn lacks(&self) {
+        self.send(Event::Lacks(self.key));
+    }
+
+    /// The worker never started, or no one can say how it ended: nothing
+    /// more is waited for of it.
+    pub fn not_started(&self) {
+        self.send(Event::NotStarted(self.key));
+    }
+
     /// The worker said it is done.
     pub fn done(&self) {
         self.send(Event::Done(self.key));
@@ -355,6 +396,11 @@ impl Node {
     /// done.
     pub fn on_close(&self, close: impl Fn() + Send + Sync + 'static) {
         self.send(Event::OnClose(self.key, Arc::new(close)));
+    }
+
+    /// What asking the worker whether its streams came is.
+    pub fn on_ask(&self, ask: impl Fn() + Send + Sync + 'static) {
+        self.send(Event::OnAsk(self.key, Arc::new(ask)));
     }
 
     /// What telling the host's monitor to stop is.
@@ -394,6 +440,13 @@ struct Driver {
     closes: HashMap<ScopeId, Arc<dyn Fn() + Send + Sync>>,
     stops: HashMap<ScopeId, Arc<dyn Fn() + Send + Sync>>,
     looks: HashMap<ScopeId, Arc<dyn Fn() + Send + Sync>>,
+    asks: HashMap<ScopeId, Arc<dyn Fn() + Send + Sync>>,
+    /// What was to be closed, told to stop, or asked, before it was said
+    /// how: it is once it is said, as a server still starting when the
+    /// transfer fails.
+    closes_due: HashSet<ScopeId>,
+    stops_due: HashSet<ScopeId>,
+    asks_due: HashSet<ScopeId>,
     statuses: HashMap<ScopeId, ExitStatus>,
     /// Where what the user is told goes, once the display shows it; what is
     /// yet to be told.
@@ -423,6 +476,10 @@ impl Driver {
             closes: HashMap::new(),
             stops: HashMap::new(),
             looks: HashMap::new(),
+            asks: HashMap::new(),
+            closes_due: HashSet::new(),
+            stops_due: HashSet::new(),
+            asks_due: HashSet::new(),
             statuses: HashMap::new(),
             reports: None,
             unsaid: VecDeque::new(),
@@ -529,6 +586,37 @@ impl Driver {
                     self.core.lose(id, how, now);
                 }
             }
+            Event::Through(key) => {
+                if let Some(id) = scope(self, key) {
+                    self.core.through(id);
+                }
+            }
+            Event::Carries(key) => {
+                if let Some(id) = scope(self, key) {
+                    self.core.carries(id, now);
+                }
+            }
+            Event::Joined(key) => {
+                if let Some(id) = scope(self, key) {
+                    self.core.joined(id);
+                }
+            }
+            Event::Started(key) => {
+                // Late from a round over, it names none of this one's.
+                if scope(self, key).is_some() {
+                    self.core.started();
+                }
+            }
+            Event::Lacks(key) => {
+                if let Some(id) = scope(self, key) {
+                    self.core.lacks(id, now);
+                }
+            }
+            Event::NotStarted(key) => {
+                if let Some(id) = scope(self, key) {
+                    self.core.worker_ended(id, now);
+                }
+            }
             Event::Done(key) => {
                 if let Some(id) = scope(self, key) {
                     self.core.done(id, now);
@@ -558,11 +646,25 @@ impl Driver {
             Event::OnClose(key, close) => {
                 if let Some(id) = scope(self, key) {
                     self.closes.insert(id, close);
+                    if self.closes_due.remove(&id) {
+                        self.close(id);
+                    }
+                }
+            }
+            Event::OnAsk(key, ask) => {
+                if let Some(id) = scope(self, key) {
+                    self.asks.insert(id, ask);
+                    if self.asks_due.remove(&id) {
+                        self.ask(id);
+                    }
                 }
             }
             Event::OnStop(key, stop) => {
                 if let Some(id) = scope(self, key) {
                     self.stops.insert(id, stop);
+                    if self.stops_due.remove(&id) {
+                        self.stop(id);
+                    }
                 }
             }
             Event::OnLook(key, look) => {
@@ -590,7 +692,7 @@ impl Driver {
                 self.core.terminate(now);
             }
             Event::Finish => self.core.finish(now),
-            Event::Fail(why) => self.core.fail(Cause::Said(why), now),
+            Event::Fail(why) => self.core.said(why, now),
             Event::Show(reports) => self.reports = reports,
         }
     }
@@ -598,7 +700,7 @@ impl Driver {
     /// Lets go of what ran in a round over: what names it names nothing
     /// from now on.
     fn let_go(&mut self, gone: &[ScopeId]) {
-        let gone: std::collections::HashSet<ScopeId> = gone.iter().copied().collect();
+        let gone: HashSet<ScopeId> = gone.iter().copied().collect();
         self.scopes.retain(|_, id| !gone.contains(id));
         self.processes.retain(|_, (id, _)| !gone.contains(id));
         for id in &gone {
@@ -608,6 +710,10 @@ impl Driver {
             self.closes.remove(id);
             self.stops.remove(id);
             self.looks.remove(id);
+            self.asks.remove(id);
+            self.closes_due.remove(id);
+            self.stops_due.remove(id);
+            self.asks_due.remove(id);
             self.statuses.remove(id);
         }
     }
@@ -629,7 +735,8 @@ impl Driver {
                 {
                     self.statuses.insert(worker, status);
                 }
-                self.core.exited(id, now);
+                let killed = status.signal() == Some(libc::SIGKILL);
+                self.core.exited_so(id, killed, now);
             }
         }
     }
@@ -651,20 +758,9 @@ impl Driver {
                     });
                 }
             }
-            // Each in a thread of its own, should what it writes on wait for
-            // room.
-            Action::Close(id) => {
-                if let Some(close) = self.closes.get(&id) {
-                    let close = Arc::clone(close);
-                    crate::threads::spawn("close", move || close());
-                }
-            }
-            Action::SendStop(id) => {
-                if let Some(stop) = self.stops.get(&id) {
-                    let stop = Arc::clone(stop);
-                    crate::threads::spawn("stop", move || stop());
-                }
-            }
+            Action::Close(id) => self.close(id),
+            Action::SendStop(id) => self.stop(id),
+            Action::Ask(id) => self.ask(id),
             Action::Note(note) => {
                 let said = self.said(&note);
                 if let Some(said) = said {
@@ -695,6 +791,38 @@ impl Driver {
             }
         }
         None
+    }
+
+    /// Closes what the client writes to a scope, or once it is said how: in
+    /// a thread of its own, should what it writes on wait for room.
+    fn close(&mut self, id: ScopeId) {
+        let Some(close) = self.closes.get(&id) else {
+            self.closes_due.insert(id);
+            return;
+        };
+        let close = Arc::clone(close);
+        crate::threads::spawn("close", move || close());
+    }
+
+    /// Tells a host's monitor to stop, as [`Driver::close`] closes.
+    fn stop(&mut self, id: ScopeId) {
+        let Some(stop) = self.stops.get(&id) else {
+            self.stops_due.insert(id);
+            return;
+        };
+        let stop = Arc::clone(stop);
+        crate::threads::spawn("stop", move || stop());
+    }
+
+    /// Asks a worker whether its streams came, as [`Driver::close`] closes:
+    /// once it was told to go on, and not before.
+    fn ask(&mut self, id: ScopeId) {
+        let Some(ask) = self.asks.get(&id) else {
+            self.asks_due.insert(id);
+            return;
+        };
+        let ask = Arc::clone(ask);
+        crate::threads::spawn("ask", move || ask());
     }
 
     /// Says how a worker, or process, looks from outside: one of the
@@ -833,6 +961,26 @@ pub fn describe(cause: &Cause, names: &HashMap<ScopeId, String>, timing: Timing)
     match cause {
         Cause::Failed { worker, message } => format!("{} failed: {message}", name(worker)),
         Cause::Gone { worker } => format!("{} ended before it was done", name(worker)),
+        Cause::Unjoined {
+            channel,
+            worker,
+            late,
+            session,
+        } => {
+            let (channel, worker) = (name(channel), name(worker));
+            match late {
+                None if *session => format!(
+                    "{channel} to {worker} ended before the stream was there, as where \
+                     {}",
+                    crate::transport::NO_MORE_SESSIONS
+                ),
+                None => format!("{channel} to {worker} ended before the stream was there"),
+                Some(silence) => format!(
+                    "{channel} to {worker} did not open within {} s",
+                    silence.as_secs()
+                ),
+            }
+        }
         Cause::Lost { host, how } => {
             format!("{}: {}", name(host), lost("it", *how, timing))
         }
@@ -850,7 +998,6 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicUsize;
 

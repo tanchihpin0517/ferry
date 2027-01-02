@@ -26,8 +26,11 @@
 //!   host, before it is taken for lost; how long what is waited for before
 //!   the heartbeat may take; and the grace of a host that lost its
 //!   connection. The heartbeat goes six times within it.
+//! - `FERRY_TEST_BUILD_USED=<seconds>`: how often a host's monitor marks the
+//!   build it runs used, instead of 10 minutes.
 //! - `FERRY_TEST_STALL=<role>`: each stage of that role waits 5 s as it
-//!   starts, as one held up would; `signals`, the thread that takes them,
+//!   starts, as one held up would; `follow`, each of the client's that read what a server
+//!   says, which is heard late then; `signals`, the thread that takes them,
 //!   so that a signal waits meanwhile; `signal-taken`, the same thread once
 //!   it has taken a signal, before it does anything about it.
 //! - `FERRY_TEST_STREAMS=<count>`: how many streams the client makes
@@ -36,7 +39,8 @@
 //!   it makes it, before anything goes on it, as a dropped connection would.
 //! - `FERRY_TEST_BEAT_LOG=<path>`: each heartbeat on a link, as it is sent
 //!   and as it is heard, at either end, noted in that file as `client sent`,
-//!   `host heard` and so on, with the time on the monotonic clock, which
+//!   `host heard` and so on, and each ping of the client's, as `client
+//!   pinged`, with the time on the monotonic clock, which
 //!   every process on one machine shares: for its delay behind the data to
 //!   be measured, both ends on one machine, the network between simulated.
 //! - `FERRY_TEST_REMOVE_DEPTH=<directories>`: how deep a tree is deleted,
@@ -47,6 +51,9 @@
 //!   with what each costs beside, are held before they are sorted on disk,
 //!   instead of [`crate::sorted::HELD`], so that a test can go past it with
 //!   a directory of a few hundred names.
+//! - `FERRY_TEST_STAT_FAILS=<name>`: looking at what has that name, in any
+//!   directory, fails with `EIO`, as on a network filesystem for a moment,
+//!   where opening and deleting it do not.
 //! - `FERRY_TEST_UNWATCHED=1`: the watcher takes SOURCE for on a
 //!   filesystem whose changes it cannot all see, as NFS.
 //! - `FERRY_TEST_WATCHES=<count>`: the watcher adds at most that many
@@ -65,12 +72,14 @@ static MAX_PAYLOAD: OnceLock<Option<u32>> = OnceLock::new();
 static MASTER_WAIT: OnceLock<Option<u64>> = OnceLock::new();
 static STILL: OnceLock<Option<u64>> = OnceLock::new();
 static SILENCE: OnceLock<Option<u64>> = OnceLock::new();
+static BUILD_USED: OnceLock<Option<u64>> = OnceLock::new();
 static STALL: OnceLock<Option<String>> = OnceLock::new();
 static REMOVE_DEPTH: OnceLock<Option<usize>> = OnceLock::new();
 static NAMES_HELD: OnceLock<Option<usize>> = OnceLock::new();
 static BEAT_LOG: OnceLock<Option<String>> = OnceLock::new();
 static STREAMS: OnceLock<Option<String>> = OnceLock::new();
 static CUT_STREAM: OnceLock<Option<String>> = OnceLock::new();
+static STAT_FAILS: OnceLock<Option<String>> = OnceLock::new();
 static UNWATCHED: OnceLock<Option<String>> = OnceLock::new();
 static WATCHES: OnceLock<Option<String>> = OnceLock::new();
 
@@ -101,6 +110,14 @@ pub fn fail_if(point: &str) -> Result<()> {
 /// error, but a way taken instead of another.
 pub fn failing(point: &str) -> bool {
     wanted(&FAIL, "FERRY_TEST_FAIL") == Some(point)
+}
+
+/// Fails, if `FERRY_TEST_STAT_FAILS` is `name`.
+pub fn stat_fails(name: &[u8]) -> std::io::Result<()> {
+    match wanted(&STAT_FAILS, "FERRY_TEST_STAT_FAILS") {
+        Some(failing) if failing.as_bytes() == name => Err(rustix::io::Errno::IO.into()),
+        _ => Ok(()),
+    }
 }
 
 /// The largest payload a packet may have, if `FERRY_TEST_MAX_PAYLOAD` sets
@@ -193,6 +210,12 @@ pub fn still() -> Option<std::time::Duration> {
 /// connection, if `FERRY_TEST_SILENCE` says.
 pub fn silence() -> Option<std::time::Duration> {
     seconds(&SILENCE, "FERRY_TEST_SILENCE")
+}
+
+/// How often a host's monitor marks its build used, if
+/// `FERRY_TEST_BUILD_USED` says.
+pub fn build_used() -> Option<std::time::Duration> {
+    seconds(&BUILD_USED, "FERRY_TEST_BUILD_USED")
 }
 
 /// How many streams the client makes, if `FERRY_TEST_STREAMS` says.

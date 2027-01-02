@@ -162,11 +162,11 @@ pub fn serve(build: &str, sudo: bool, port: bool, lifeline: bool) -> Result<()> 
         // How the stream is compressed, as its first says: all are alike.
         let mut compress = None;
         while taken_wires.iter().any(Option::is_none) {
-            let wire = match joining.accept(&scope) {
+            let came = match joining.accept(&scope) {
                 Err(error) if error.is::<join::Silent>() => continue,
-                accepted => accepted?.1,
+                came => came,
             };
-            let taken = match taken(wire) {
+            let taken = match came.and_then(|(_, wire)| taken(wire)) {
                 Ok(taken) => taken,
                 Err(error) => {
                     let _ = tell(&Report::Failed(format!("{error:#}")));
@@ -183,6 +183,8 @@ pub fn serve(build: &str, sudo: bool, port: bool, lifeline: bool) -> Result<()> 
                 *slot = Some(wire);
             }
         }
+        JOINED.store(true, Ordering::SeqCst);
+        let _ = tell(&Report::Joined);
         // The streams are one connection, whose pipes the peers read and write:
         // the other side's start mark found on each, past what a host's shell
         // printed. One that never starts, as one cut short before that mark
@@ -200,6 +202,7 @@ pub fn serve(build: &str, sudo: bool, port: bool, lifeline: bool) -> Result<()> 
             }
             wires.push(wire);
         }
+        let _ = tell(&Report::Started);
         let windows = pipes::Windows {
             manifest: match hello.paced_bytes {
                 0 => pipes::Windows::default().manifest,
@@ -363,12 +366,23 @@ fn report_telemetry() {
     }
 }
 
+/// Each of the server's streams came, and the client is told so, if not yet,
+/// next.
+static JOINED: AtomicBool = AtomicBool::new(false);
+
 /// Answers what the client asks on the control connection, a snapshot of
-/// where the threads are, until the connection ends, or is taken for broken.
+/// where the threads are, and whether the streams came, until the connection
+/// ends, or is taken for broken.
 fn listen(reader: &mut impl Read) {
     while let Ok(Some(packet)) = protocol::receive(reader) {
-        if let Ok(Control::Snapshot) = packet.decode::<Control>() {
-            let _ = tell(&Report::Snapshot(profile::snapshot()));
+        match packet.decode::<Control>() {
+            Ok(Control::Snapshot) => {
+                let _ = tell(&Report::Snapshot(profile::snapshot()));
+            }
+            Ok(Control::Streams) if !JOINED.load(Ordering::SeqCst) => {
+                let _ = tell(&Report::Lacking);
+            }
+            _ => {}
         }
     }
 }

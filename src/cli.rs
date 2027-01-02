@@ -579,11 +579,14 @@ pub fn run() -> Result<ExitCode> {
 
 /// The server writes nothing but packets to its output, and reports a failure
 /// to the client in a packet, so it prints nothing itself. A stream joining
-/// it prints why it cannot.
+/// it prints why it cannot, but where an end of it is gone.
 fn serve(join: Option<&str>, sudo: bool, port: bool, lifeline: bool) -> ExitCode {
     let served = match join {
-        Some(socket) => transport::join(socket, sudo)
-            .inspect_err(|error| crate::status::say(format_args!("{error:#}"))),
+        Some(socket) => transport::join(socket, sudo).inspect_err(|error| {
+            if !error.is::<transport::join::Gone>() {
+                crate::status::say(format_args!("{error:#}"));
+            }
+        }),
         None => peer::serve(&build_info::identity(), sudo, port, lifeline),
     };
     match served {
@@ -1103,12 +1106,22 @@ fn watching(
 
 /// Preparing failed, as `error` says: the monitor ends the transfer, and
 /// says why it failed, a server's internal error before all, as a
-/// transfer's end does, or that it was stopped, as asked.
+/// transfer's end does, or that it was stopped, as asked; or that a
+/// stream's channel ended, which what was being prepared then failed for.
 fn failed_preparing(client: &monitor::client::Client, error: anyhow::Error) -> anyhow::Error {
     client.fail(format!("{error:#}"));
     let over = client.wait();
     stopped(&over.reason)
         .or_else(|| internal(&over))
+        .or_else(|| {
+            let cause = match &over.reason {
+                monitor::Reason::Failed(cause @ monitor::Cause::Unjoined { .. }) => cause,
+                _ => return None,
+            };
+            let timing = monitor::Timing::wanted();
+            let why = monitor::client::describe(cause, &over.names, timing);
+            Some(anyhow::anyhow!("{why}"))
+        })
         .unwrap_or(error)
 }
 

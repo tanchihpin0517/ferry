@@ -403,6 +403,81 @@ fn an_interrupted_copy_leaves_no_temporary_files() {
     assert!(fs::read(destination.join("big")).unwrap() == fs::read(source.join("big")).unwrap());
 }
 
+/// A run interrupted while it works in directories its owner may not write
+/// in, which it let itself into, gives them back the permissions they had,
+/// once it has removed its temporary files from them: an extra one being
+/// emptied too, and one reached only through another.
+#[test]
+fn an_interrupted_run_gives_directories_it_let_itself_into_their_permissions_back() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let set = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+    let worked_in = ["a", "a/b"];
+    for directory in worked_in {
+        fs::create_dir_all(source.join(directory)).unwrap();
+        for file in 0..1000 {
+            fs::write(source.join(directory).join(format!("f{file}")), "x").unwrap();
+        }
+        set(&source.join(directory), 0o755);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut interrupted = 0;
+    for round in 0..50 {
+        let destination = temp.path().join(format!("destination-{round}"));
+        let directories = ["a", "a/b", "old", "old/inner"].map(|path| destination.join(path));
+        for directory in &directories {
+            fs::create_dir_all(directory).unwrap();
+        }
+        for file in 0..300 {
+            fs::write(directories[3].join(format!("g{file}")), "x").unwrap();
+        }
+        for directory in directories.iter().rev() {
+            set(directory, 0o500);
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferry"))
+            .args(["sync", "--no-ui"])
+            .arg(contents(&source))
+            .arg(&destination)
+            .env("FERRY_TEST_FAIL", "unnamed")
+            .spawn()
+            .unwrap();
+        while mode(&directories[0]) == 0o500 && child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "it never began");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(round % 5 * 4));
+        // SAFETY: sending a signal to the child.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        // The client waits for its servers to end.
+        let ended = child.wait().unwrap();
+        // Finished, they have SOURCE's permissions, which are none of these.
+        let left: Vec<String> = directories
+            .iter()
+            .filter(|path| path.symlink_metadata().is_ok())
+            .filter(|path| mode(path) == 0o700)
+            .map(|path| path.display().to_string())
+            .collect();
+        for directory in directories.iter().filter(|path| path.exists()) {
+            set(directory, 0o700);
+        }
+        assert_eq!(left, Vec::<String>::new(), "round {round}: {ended}");
+        assert_eq!(temporary_files(&destination), Vec::<String>::new());
+        interrupted += u32::from(!ended.success());
+        if interrupted == 5 {
+            return;
+        }
+    }
+    panic!("interrupted {interrupted} times only");
+}
+
 /// Interrupted, a copy exits with 130, though its server, which the same
 /// Ctrl-C reaches, ends first, and the copy fails meanwhile: here the
 /// thread that takes the signal waits 5 s, before it takes it, or once it

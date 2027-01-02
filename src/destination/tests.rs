@@ -517,10 +517,11 @@ fn sync_keeps_what_the_rules_leave_out() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("destination");
     make(&root);
-    let (to_delete, listed, _) = sync(&root, true, false);
-    assert_eq!(listed, ["d/b", "d/old/"]);
+    let (to_delete, listed, forewarned) = sync(&root, true, false);
+    assert_eq!(listed, ["d/b", "d/old/g"]);
     assert_eq!(to_delete, 2);
     let (deleted, _, said) = sync(&root, false, false);
+    assert_eq!(forewarned, said);
     assert_eq!(deleted, 2);
     let under = |root: &Path| -> Vec<String> {
         tree(root)

@@ -12,7 +12,7 @@ fn secs(seconds: u64) -> Duration {
 }
 
 /// A client with one host, linked, its server as a worker carried by one
-/// `ssh`, and a server on this machine: the host, its worker, the carrier,
+/// `ssh`, and a server on this machine, both with their streams: the host, its worker, the carrier,
 /// the local worker, and the local server's process.
 struct Client {
     core: Core,
@@ -47,6 +47,8 @@ fn client() -> Client {
         },
         start,
     );
+    core.joined(remote);
+    core.joined(local);
     assert!(core.take().is_empty());
     Client {
         core,
@@ -803,4 +805,384 @@ fn a_host_monitor_lets_go_of_what_exited() {
     assert!(actions.contains(&Action::Signal(check, Signal::Term)));
     core.tick(start + secs(2));
     assert_eq!(core.take(), [Action::Note(Note::Awaiting(vec![check]))]);
+}
+
+/// A server on a host, its streams not there yet, and a stream's channel to
+/// it, with a server on this machine: the core, the server, the channel,
+/// the local server, and when they started.
+fn joining() -> (Core, ScopeId, ScopeId, ScopeId, Instant) {
+    joining_in(false)
+}
+
+/// As [`joining`], in a `watch` or not.
+fn joining_in(watch: bool) -> (Core, ScopeId, ScopeId, ScopeId, Instant) {
+    let start = Instant::now();
+    let mut core = if watch {
+        Core::watch(TIMING)
+    } else {
+        Core::client(TIMING)
+    };
+    let host = core.open(ROOT, New::Host, start);
+    core.phase(host, Phase::Linked, start);
+    let local = core.open(ROOT, New::Worker, start);
+    let remote = core.open(host, New::Worker, start);
+    let channel = core.open(
+        remote,
+        New::Process {
+            pid: 20,
+            role: Role::Stream { session: false },
+        },
+        start,
+    );
+    assert!(core.take().is_empty());
+    (core, remote, channel, local, start)
+}
+
+/// A stream's channel that ends before its server had its streams fails the
+/// transfer, once that server, asked, says so, and each server still without
+/// them, which would wait for them for ever, is told it is over; one that
+/// ends after is its stream's end.
+#[test]
+fn a_streams_channel_that_ends_before_it_got_through_fails_the_transfer() {
+    let (mut core, remote, channel, local, start) = joining();
+    core.joined(local);
+    core.exited(channel, start);
+    assert_eq!(core.take(), [Action::Ask(remote)]);
+    assert!(core.ending(ROOT).is_none());
+    core.lacks(remote, start);
+    let cause = Reason::Failed(Cause::Unjoined {
+        channel,
+        worker: remote,
+        late: None,
+        session: false,
+    });
+    assert_eq!(core.ending(ROOT), Some(&cause));
+    let actions = core.take();
+    assert!(actions.contains(&Action::Close(remote)));
+    // The one that has its streams sees them end.
+    assert!(!actions.contains(&Action::Close(local)));
+
+    let (mut core, remote, channel, _, start) = joining();
+    core.joined(remote);
+    core.exited(channel, start);
+    assert!(core.take().is_empty());
+    assert!(core.ending(ROOT).is_none());
+}
+
+/// A stream's channel may be seen to end before anything its server said is
+/// heard, as they come by different ways, and a small transfer is soon done:
+/// however late that is, a transfer done is done.
+#[test]
+fn a_channel_seen_to_end_before_its_server_is_heard_fails_nothing() {
+    // What is heard after, of the two servers, in the order each says it.
+    for heard in [
+        &[Said::Joined, Said::Started, Said::Done][..],
+        // The other server's word alone, this one's later still.
+        &[Said::PeerStarted, Said::Joined, Said::Started, Said::Done],
+        &[Said::PeerStarted, Said::PeerDone, Said::Joined, Said::Done],
+    ] {
+        for watch in [false, true] {
+            for carries in [false, true] {
+                let (mut core, remote, stream, local, start) = joining_in(watch);
+                let role = Role::Channel;
+                let late = core.open(remote, New::Process { pid: 22, role }, start);
+                // Seen to end before it was said to carry a stream, even.
+                if carries {
+                    core.exited(late, start);
+                    core.carries(late, start);
+                } else {
+                    core.exited(late, start);
+                }
+                core.exited(stream, start);
+                assert_eq!(core.take(), [Action::Ask(remote)]);
+                // Far past any silence, but for the host's.
+                let host = core.parent(remote).unwrap();
+                let mut now = start;
+                for _ in 0..10 {
+                    now += secs(20);
+                    core.heard(host, now);
+                    core.tick(now);
+                }
+                for said in heard {
+                    match said {
+                        Said::Joined => core.joined(remote),
+                        Said::Started | Said::PeerStarted => core.started(),
+                        Said::Done => core.done(remote, now),
+                        Said::PeerDone => core.done(local, now),
+                    }
+                    assert!(
+                        !matches!(core.ending(ROOT), Some(Reason::Failed(_))),
+                        "{heard:?}"
+                    );
+                }
+                if !heard.contains(&Said::PeerDone) {
+                    core.done(local, now);
+                }
+                core.worker_ended(local, now);
+                core.worker_ended(remote, now);
+                let actions = core.take();
+                if watch {
+                    let over = |action: &Action| matches!(action, Action::RoundOver(_));
+                    assert!(actions.iter().any(over), "{heard:?}: {actions:?}");
+                    assert!(core.ending(ROOT).is_none());
+                } else {
+                    assert_eq!(core.ending(ROOT), Some(&Reason::Done), "{heard:?}");
+                }
+            }
+        }
+    }
+}
+
+/// What a server says, in [`a_channel_seen_to_end_before_its_server_is_heard_fails_nothing`].
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    Joined,
+    Started,
+    Done,
+    PeerStarted,
+    PeerDone,
+}
+
+/// A failure said after the streams started is the cause, though a stream's
+/// channel, which ends of it, was seen to end first: what was said before it
+/// says that the channel got through. One said before is for the channel.
+#[test]
+fn a_channel_seen_to_end_first_is_the_cause_only_of_what_it_failed() {
+    let failed = |worker| Cause::Failed {
+        worker,
+        message: "the disk is full".to_owned(),
+    };
+    let (mut core, _, channel, local, start) = joining();
+    core.exited(channel, start);
+    core.joined(local);
+    core.started();
+    core.failed(local, "the disk is full".to_owned(), start);
+    assert_eq!(core.ending(ROOT), Some(&Reason::Failed(failed(local))));
+
+    let (mut core, remote, channel, local, start) = joining();
+    let unjoined = Cause::Unjoined {
+        channel,
+        worker: remote,
+        late: None,
+        session: false,
+    };
+    core.exited(channel, start);
+    core.joined(local);
+    core.failed(local, "the stream ended".to_owned(), start);
+    assert_eq!(core.ending(ROOT), Some(&Reason::Failed(unjoined.clone())));
+
+    // As what was being prepared is, whichever is seen first.
+    for first in [false, true] {
+        let (mut core, _, channel, _, start) = joining();
+        if first {
+            core.exited(channel, start);
+        }
+        core.said("broken pipe".to_owned(), start);
+        core.exited(channel, start);
+        assert_eq!(
+            core.ending(ROOT),
+            Some(&Reason::Failed(unjoined.clone())),
+            "first: {first}"
+        );
+    }
+    // But not where the client ended the channel itself, as it gave up.
+    let (mut core, _, channel, _, start) = joining();
+    core.exited_so(channel, true, start);
+    core.said("the server is gone".to_owned(), start);
+    let said = Cause::Said("the server is gone".to_owned());
+    assert_eq!(core.ending(ROOT), Some(&Reason::Failed(said)));
+}
+
+/// A server that ends without a word, as its stream broke, is the cause no
+/// more than one that says so, whichever is seen first; nor is a channel
+/// that ended after the one that took it along.
+#[test]
+fn the_channel_that_ended_first_is_the_cause_of_what_ended_with_it() {
+    for first in [false, true] {
+        let (mut core, remote, channel, local, start) = joining();
+        let unjoined = Cause::Unjoined {
+            channel,
+            worker: remote,
+            late: None,
+            session: false,
+        };
+        if first {
+            core.exited(channel, start);
+        }
+        core.worker_ended(local, start);
+        core.exited(channel, start);
+        let cause = Some(&Reason::Failed(unjoined));
+        assert_eq!(core.ending(ROOT), cause, "first: {first}");
+    }
+
+    let (mut core, remote, channel, _, start) = joining();
+    let role = Role::Stream { session: false };
+    let second = core.open(remote, New::Process { pid: 22, role }, start);
+    core.exited(second, start);
+    core.exited(channel, start + secs(1));
+    core.lacks(remote, start + secs(1));
+    let unjoined = Cause::Unjoined {
+        channel: second,
+        worker: remote,
+        late: None,
+        session: false,
+    };
+    assert_eq!(core.ending(ROOT), Some(&Reason::Failed(unjoined)));
+}
+
+/// The server at the stream's other end, which saw it end, may say so
+/// first: the channel is the cause still, unless the monitor killed it, as
+/// it does once the transfer fails for anything else.
+#[test]
+fn a_streams_channel_that_ended_is_the_cause_whatever_its_peer_said() {
+    let (mut core, remote, channel, local, start) = joining();
+    core.failed(local, "the stream ended".to_owned(), start);
+    assert!(core.take().contains(&Action::Signal(channel, Signal::Kill)));
+    core.exited_so(channel, false, start);
+    assert_eq!(
+        core.ending(ROOT),
+        Some(&Reason::Failed(Cause::Unjoined {
+            channel,
+            worker: remote,
+            late: None,
+            session: false,
+        }))
+    );
+
+    let (mut core, _, channel, local, start) = joining();
+    core.failed(local, "the disk is full".to_owned(), start);
+    core.exited_so(channel, true, start);
+    assert_eq!(
+        core.ending(ROOT),
+        Some(&Reason::Failed(Cause::Failed {
+            worker: local,
+            message: "the disk is full".to_owned(),
+        }))
+    );
+}
+
+/// A stream's channel that does not get through within the silence, however
+/// much is heard from its host, fails the transfer, once the server says it
+/// does not have it, and is killed.
+#[test]
+fn a_streams_channel_that_never_gets_through_fails_the_transfer() {
+    let (mut core, remote, channel, _, start) = joining();
+    let host = core.parent(remote).unwrap();
+    core.heard(host, start + secs(20));
+    assert_eq!(core.next(), Some(start + secs(30)));
+    core.tick(start + secs(29));
+    assert!(core.ending(ROOT).is_none());
+    core.tick(start + secs(30));
+    assert_eq!(core.take(), [Action::Ask(remote)]);
+    assert!(core.ending(ROOT).is_none());
+    // Asked once.
+    core.tick(start + secs(31));
+    assert!(core.take().is_empty());
+    core.lacks(remote, start + secs(31));
+    assert_eq!(
+        core.ending(ROOT),
+        Some(&Reason::Failed(Cause::Unjoined {
+            channel,
+            worker: remote,
+            late: Some(secs(30)),
+            session: false,
+        }))
+    );
+    let actions = core.take();
+    assert!(actions.contains(&Action::Close(remote)));
+    assert!(actions.contains(&Action::Signal(channel, Signal::Kill)));
+}
+
+/// Once either server says the streams started, each has them: what the
+/// other says so itself may wait behind the data it sends, past any silence.
+#[test]
+fn streams_that_started_are_there_for_both_servers() {
+    let (mut core, _, channel, _, start) = joining();
+    core.started();
+    assert_eq!(core.next(), Some(start + secs(30)));
+    core.heard(
+        core.parent(core.parent(channel).unwrap()).unwrap(),
+        start + secs(29),
+    );
+    core.tick(start + secs(31));
+    assert!(core.ending(ROOT).is_none());
+    core.exited(channel, start + secs(31));
+    assert!(core.ending(ROOT).is_none());
+}
+
+/// A channel that did not get through yet is killed as the user stops the
+/// transfer, as it may wait for a password; one that did ends as what it
+/// carries does.
+#[test]
+fn a_channel_not_through_is_killed_as_the_transfer_stops() {
+    for through in [false, true] {
+        let (mut core, remote, _, _, start) = joining();
+        let channel = core.open(
+            remote,
+            New::Process {
+                pid: 21,
+                role: Role::Channel,
+            },
+            start,
+        );
+        if through {
+            core.through(channel);
+        }
+        core.interrupt(start);
+        assert_eq!(
+            core.take().contains(&Action::Signal(channel, Signal::Kill)),
+            !through
+        );
+    }
+}
+
+/// A stream's session that the client waited for as a channel, which one
+/// refused fails nothing for, as the transfer goes on with fewer, fails it
+/// once it carries the stream, until the server says it has it.
+#[test]
+fn a_channel_that_carries_a_stream_is_the_streams_from_then_on() {
+    for (carries, has, before) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        // It ended as others were waited for still.
+        (true, false, true),
+    ] {
+        let (mut core, remote, stream, _, start) = joining();
+        core.through(stream);
+        let channel = core.open(
+            remote,
+            New::Process {
+                pid: 21,
+                role: Role::Channel,
+            },
+            start,
+        );
+        if before {
+            core.exited(channel, start);
+            assert!(core.ending(ROOT).is_none());
+        }
+        if carries {
+            core.carries(channel, start);
+        }
+        if has {
+            core.started();
+        }
+        core.exited(channel, start);
+        assert_eq!(core.take().contains(&Action::Ask(remote)), carries && !has);
+        if carries && !has {
+            core.lacks(remote, start);
+        }
+        let cause = Reason::Failed(Cause::Unjoined {
+            channel,
+            worker: remote,
+            late: None,
+            session: true,
+        });
+        assert_eq!(
+            core.ending(ROOT),
+            (carries && !has).then_some(&cause),
+            "carries: {carries}, has: {has}"
+        );
+    }
 }
