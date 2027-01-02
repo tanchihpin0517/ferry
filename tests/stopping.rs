@@ -108,6 +108,11 @@ fn program(path: &Path, text: &str) {
 impl Ferry {
     /// Starts a push to a host, `stuck` hanging on it, with `options`.
     fn start(stuck: &str, options: &[&str]) -> Self {
+        Self::start_with(stuck, options, &[])
+    }
+
+    /// As [`Ferry::start`], with `environment` set.
+    fn start_with(stuck: &str, options: &[&str], environment: &[(&str, &str)]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path();
         for directory in ["home", "source", "bin"] {
@@ -130,6 +135,7 @@ impl Ferry {
             .env("FAKE_FERRY", env!("CARGO_BIN_EXE_ferry"))
             .env("FAKE_STUCK", stuck)
             .env("FAKE_DIR", path)
+            .envs(environment.iter().copied())
             .env(
                 "PATH",
                 format!(
@@ -300,6 +306,19 @@ fn it_stops_while_the_ssh_configuration_is_read() {
 #[test]
 fn it_stops_while_a_master_is_asked_whether_it_is_up() {
     stops_while_stuck("-O");
+}
+
+/// A master that hangs is not logged in past: an `ssh` that asks in the
+/// terminal would wait for it as well, for as long as the one typing takes.
+#[test]
+fn a_master_that_hangs_has_nothing_asked_in_the_terminal() {
+    let mut ferry = Ferry::start_with("-O", &[], &[("FERRY_TEST_MASTER_WAIT", "1")]);
+    let status = ferry.ended(PATIENCE);
+    let shown = ferry.shown();
+    assert_eq!(status.code(), Some(1), "{shown}");
+    assert!(shown.contains("did not answer"), "{shown}");
+    assert!(!shown.contains("login code"), "{shown}");
+    assert!(ferry.stuck().is_empty() && ferry.echoes());
 }
 
 #[test]

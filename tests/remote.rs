@@ -1111,6 +1111,45 @@ fn a_master_that_never_answers_is_given_up_on() {
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
 }
 
+/// An `ssh -O check` that never ends, as where the master it asks hangs:
+/// Ferry gives up on it, saying why, and ends it, rather than wait for
+/// ever; nor does it log in, which would wait for the same master.
+#[test]
+fn a_master_that_never_says_whether_it_is_up_is_given_up_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let (checks, logins) = (temp.path().join("checks"), temp.path().join("logins"));
+    let ssh = script_ssh(
+        temp.path(),
+        "hung-master-ssh",
+        &format!(
+            "case \"$*\" in *' -O check '*) echo $$ >> '{}'; exec sleep 1000;; \
+             *' -N '*) echo $$ >> '{}'; exit 255;; esac\nexit 0\n",
+            checks.display(),
+            logins.display()
+        ),
+    );
+    let started = std::time::Instant::now();
+    let output = copy_without_terminal(
+        temp.path(),
+        ssh.to_str().unwrap(),
+        &[("FERRY_TEST_MASTER_WAIT", "2")],
+    );
+    let took = started.elapsed();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("its ControlMaster did not answer `ssh -O check` for 2 s"),
+        "{stderr}"
+    );
+    assert!(took >= std::time::Duration::from_secs(2), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    assert!(!logins.exists(), "{stderr}");
+    let checks = fs::read_to_string(&checks).unwrap();
+    assert_eq!(checks.lines().count(), 1);
+    let check = rustix::process::Pid::from_raw(checks.trim().parse().unwrap()).unwrap();
+    assert!(rustix::process::test_kill_process(check).is_err());
+}
+
 /// Whether the process `pid` is gone, or no more than a zombie waiting for
 /// whoever adopted it to reap it, or dead, as it is for a moment while it is
 /// reaped: `Z` then `X`.

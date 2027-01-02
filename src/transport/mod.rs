@@ -551,7 +551,7 @@ fn carried(
 fn log_in(ssh: &Ssh, scope: &Scope) -> Result<Option<Holder>> {
     let which = "the SSH connection";
     let wait = crate::inject::master_wait().unwrap_or(MASTER_WAIT);
-    let up = || master_up(ssh.check(), scope);
+    let up = || master_up(ssh.check(), scope, wait);
     let quietly = {
         let _shown = crate::status::show(format!("connecting to {}", ssh.host()));
         hold(up, ssh.hold_quietly(), true, scope, wait)
@@ -565,8 +565,8 @@ fn log_in(ssh: &Ssh, scope: &Scope) -> Result<Option<Holder>> {
     if !scope.sleep(LOOK) {
         scope.check()?;
     }
-    // Asking would run it no better.
-    if error.is::<CannotRun>() {
+    // Asking would run it no better, nor have a master answer.
+    if error.is::<CannotRun>() || error.is::<NoAnswer>() {
         return Err(error.context(format!("{}: {which}", ssh.host())));
     }
     let Ok(terminal) = std::fs::File::open("/dev/tty") else {
@@ -606,6 +606,23 @@ impl std::fmt::Display for CannotRun {
 
 impl std::error::Error for CannotRun {}
 
+/// A ControlMaster is there, but does not say whether it is up: a login
+/// would wait for it as well.
+#[derive(Debug)]
+struct NoAnswer(Duration);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            formatter,
+            "its ControlMaster did not answer `ssh -O check` for {} s",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 /// Whether `ssh`, as `hold` says it failed, was refused a login: a key it
 /// did not have, or a password or code it could not ask for. Its exit status
 /// says nothing of it, 255 for a host it could not reach as well.
@@ -621,9 +638,10 @@ fn refused_a_login(error: &anyhow::Error) -> bool {
     .any(|sign| said.contains(sign))
 }
 
-/// How long a quiet login may hold a connection with no master to share
-/// answering: `ssh` logged in, but something, such as a `FERRY_SSH` that
-/// ignores `ControlPath`, keeps it from being shared.
+/// How long a ControlMaster may take to answer: one asked whether it is up,
+/// and that of a quiet login, which may hold a connection with no master to
+/// share answering: `ssh` logged in, but something, such as a `FERRY_SSH`
+/// that ignores `ControlPath`, keeps it from being shared.
 const MASTER_WAIT: Duration = Duration::from_secs(30);
 
 /// How often a login is looked at, until its master is up.
@@ -633,8 +651,9 @@ const LOOK: Duration = Duration::from_millis(100);
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether the ControlMaster that `ssh` would share answers, as `check`, its
-/// `ssh -O check`, says; the end of `scope`, should that come first.
-fn master_up(mut check: Command, scope: &Scope) -> Result<bool> {
+/// `ssh -O check`, says: [`NoAnswer`], if that does not end within `wait`,
+/// as where the master hangs; the end of `scope`, should that come first.
+fn master_up(mut check: Command, scope: &Scope, wait: Duration) -> Result<bool> {
     let Ok(check) = Child::spawn(
         check
             .stdin(Stdio::null())
@@ -644,14 +663,14 @@ fn master_up(mut check: Command, scope: &Scope) -> Result<bool> {
     ) else {
         return Ok(false);
     };
-    match check.wait_in(scope, None) {
-        Ok(status) => Ok(status.is_some_and(|status| status.success())),
-        Err(ended) => {
-            check.kill();
-            check.wait();
-            Err(ended.into())
-        }
+    let ended = check.wait_in(scope, Some(std::time::Instant::now() + wait));
+    if let Ok(Some(status)) = ended {
+        return Ok(status.success());
     }
+    check.kill();
+    check.wait();
+    ended?;
+    Err(NoAnswer(wait).into())
 }
 
 /// Starts `holder`, an `ssh -N`, and waits until the ControlMaster is up, as

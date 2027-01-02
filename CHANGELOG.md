@@ -31,6 +31,9 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   `ssh` that a Ctrl-C ended was followed by one that asked for a password,
   and `sudo`'s prompt stayed until it was answered. The terminal's echo,
   which either prompt turns off, is put back.
+- **A ControlMaster that hangs is given up on after 30 seconds,** and the
+  transfer fails, saying so: Ferry waited for ever for the `ssh -O check`
+  that asks it whether it is up.
 
 ## [0.24.0] - 2026-11-20
 
