@@ -328,7 +328,7 @@ its control connection, however the watch ends.
    side, and is ready: the manifest, the data, the answers and control.
 
 Each of the K streams is made so, numbered 0 to K−1, where
-K = min(8, max(1, ⌈RTT ÷ 15 ms⌉)), the round trip to the farthest host as
+K = min(8, max(1, ⌈RTT ÷ 2 ms⌉)), the round trip to the farthest host as
 the link times it, and one on this machine; `Proceed` tells each server
 how many. The first carries every pipe; the others carry the data's chunks
 alone.

@@ -44,13 +44,19 @@ use crate::protocol::Welcome;
 
 /// How many streams a transfer needs, where the round trip to the farthest
 /// host is `round_trip`: one SSH channel carries at most its window, 2 MiB,
-/// each round trip, so filling about 1 Gbit/s takes one for each 15 ms of
-/// it; at least one, and at most [`join::STREAMS`]. One on this machine.
+/// each round trip, so a stream for each 2 ms of it carries about 1 GB/s
+/// together, as much as the one core an SSH connection is ciphered on does;
+/// at least one, and at most [`join::STREAMS`]. One on this machine.
+///
+/// More than it needs is a little slower, as 14% over 10 Gbit/s at 1 ms with
+/// eight; and where the connection is slow, each has some data waiting in
+/// `ssh`, which a shell on the connection, the heartbeat and a stop wait
+/// behind: see the design's measurements.
 pub fn count_for(round_trip: Option<std::time::Duration>) -> u8 {
     let Some(round_trip) = round_trip else {
         return 1;
     };
-    let each = std::time::Duration::from_millis(15);
+    let each = std::time::Duration::from_millis(2);
     let count = round_trip.as_nanos().div_ceil(each.as_nanos());
     count.clamp(1, u128::from(join::STREAMS)) as u8
 }
@@ -534,18 +540,19 @@ mod tests {
         skipped.before
     }
 
-    /// A stream for each 15 ms of the round trip, from one to eight.
+    /// A stream for each 2 ms of the round trip, from one to eight.
     #[test]
     fn streams_go_with_the_round_trip() {
         let ms = std::time::Duration::from_millis;
         for (round_trip, count) in [
             (None, 1),
             (Some(ms(0)), 1),
+            (Some(ms(1)), 1),
             (Some(ms(2)), 1),
-            (Some(ms(15)), 1),
-            (Some(ms(16)), 2),
-            (Some(ms(30)), 2),
-            (Some(ms(31)), 3),
+            (Some(ms(3)), 2),
+            (Some(ms(5)), 3),
+            (Some(ms(14)), 7),
+            (Some(ms(15)), 8),
             (Some(ms(120)), 8),
             (Some(ms(250)), 8),
         ] {

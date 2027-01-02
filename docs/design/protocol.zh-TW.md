@@ -180,7 +180,7 @@ ready 之後，server 什麼都不改，等 client 比對完兩個 root，送來
 3. host 上的 server，由 listener 讀 `01` 或秘密，回開頭標記，它經 socket pair 到另一邊的 server。
 4. 每個 server 讀標頭，跳到對面來的開頭標記，就 ready：manifest、data、answers 與 control。
 
-K 條 stream 各做一次，編號 0 到 K−1，K = min(8, max(1, ⌈RTT ÷ 15 ms⌉))，RTT 是連結量到的、到最遠的 host 的往返時間，本機是一條；`Proceed` 告訴每個 server 有幾條。第一條攜帶每條 pipe；其他的只攜帶 data 的塊。
+K 條 stream 各做一次，編號 0 到 K−1，K = min(8, max(1, ⌈RTT ÷ 2 ms⌉))，RTT 是連結量到的、到最遠的 host 的往返時間，本機是一條；`Proceed` 告訴每個 server 有幾條。第一條攜帶每條 pipe；其他的只攜帶 data 的塊。
 
 ### 交接
 
