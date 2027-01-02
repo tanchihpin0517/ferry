@@ -129,8 +129,13 @@ before it; see the third rule.
    connection drops, the Destination deletes the temporary files of the
    files it did not finish. A file without a name goes with the process,
    however it ends; only the Destination itself crashing, or being killed,
-   can leave a temporary name behind, and only where files are written
-   under one.
+   can leave a temporary name behind: where files are written under one, or,
+   on Linux, in the moment between a file taking one and being renamed over
+   what has its name, its content whole by then. No call gives a file
+   without a name one that is taken, so that moment cannot be spared, and it
+   is no longer than the two calls, one after the other. `sync` deletes what
+   was left, as what the Source does not have; `copy` does not, as it
+   deletes nothing, and cannot tell it from another Ferry's at work there.
 2. **Verified end to end.** The sender hashes each file with BLAKE3 as it reads
    it, and the receiver hashes it as it writes. The file takes its name only if
    the two hashes match. A file is read up to the size it had when it was opened,
