@@ -331,19 +331,25 @@ fn a_side_slow_to_join_is_waited_for() {
     fs::create_dir(temp.path().join("home")).unwrap();
     tree(&temp.path().join("source"));
     // An ssh whose streams, and the control connection's channel, join the
-    // server 5 s late, as where the host's shell startup files are slow. The
-    // Source, on this machine, has its end of the stream by then, on which
-    // nothing comes until the other end joins: its session waits, as it
-    // takes a stream for broken only once nothing came on it for 20 s.
+    // server 5 s late, as where the host's shell startup files are slow: well
+    // within the 30 s a channel may take to get through. What it runs comes
+    // as octal escapes, for any login shell to pass on.
     let slow = temp.path().join("slow-ssh");
+    let late = temp.path().join("late");
+    let join: String = "--join".bytes().map(|b| format!("\\{b:03o}")).collect();
     fs::write(
         &slow,
-        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift 2\n\
-         case \"$1\" in *--join*) sleep 5;; esac\nexec sh -c \"$1\"\n",
+        format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift 2\n\
+             case \"$1\" in *'{join}'*) sleep 5; echo late >> '{}';; esac\n\
+             exec sh -c \"$1\"\n",
+            late.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
     let destination = temp.path().join("destination");
+    let started = std::time::Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_ferry"))
         .args(["copy", "--remote-join", "--remote-ferry"])
         .arg(env!("CARGO_BIN_EXE_ferry"))
@@ -360,6 +366,10 @@ fn a_side_slow_to_join_is_waited_for() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(fs::read(destination.join("dir/file")).unwrap(), b"content");
+    // The control connection, then a stream at least, each late.
+    let late = fs::read_to_string(&late).unwrap();
+    assert!(late.lines().count() >= 2, "{late}");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(10));
 }
 
 #[test]
