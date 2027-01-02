@@ -107,6 +107,10 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   password in the middle of the transfer. And with `ControlMaster yes` in
   `~/.ssh/config`, every `ssh` Ferry ran did so: five logins for a copy,
   now one.
+- **A `--watch` to a host that runs for more than an hour no longer loses
+  its Ferry there.** Another version installed on the host meanwhile, which
+  removes old ones not used in the last hour, could remove the one the
+  watch runs, and its next round failed.
 
 ## [0.24.0] - 2026-11-20
 

@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,7 +124,54 @@ pub fn run(tag: &str) -> Result<()> {
             accept(&listening, &shared, &events_in, &children_in)
         });
     }
+    if let Some(build) = own_build() {
+        let shared = Arc::clone(&shared);
+        let every = crate::inject::build_used().unwrap_or(USED_EVERY);
+        crate::threads::spawn("build-used", move || {
+            while shared.scope.sleep(every) {
+                // Should it fail, the build is as old as it was: a transfer
+                // is not failed for it.
+                let _ = used(&build);
+            }
+        });
+    }
     drive(timing, &events, &children, &shared)
+}
+
+/// How often the monitor marks its build used: well within the hour an
+/// install keeps one that was; see [`crate::prepare::install::keep_recent`].
+const USED_EVERY: Duration = Duration::from_secs(600);
+
+/// The directory of the build that runs here, where an install put it, as
+/// `bin/<build>` in Ferry's directory; none where this is a program of
+/// yours, as `--remote-ferry` names, whose directory is no matter of
+/// Ferry's.
+fn own_build() -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?;
+    let build = program.parent()?;
+    let installed = program.file_name()? == "ferry"
+        && build.file_name()? == build_info::identity().as_str()
+        && build.parent()?.file_name()? == "bin";
+    installed.then(|| build.to_owned())
+}
+
+/// Marks `build`, a build's directory, used now, as `touch` does, so that
+/// an install by another client, which removes old builds, keeps it while
+/// it runs: a watch, or a long transfer, starts servers from it later too.
+fn used(build: &Path) -> io::Result<()> {
+    let now = rustix::fs::Timespec {
+        tv_sec: 0,
+        tv_nsec: rustix::fs::UTIME_NOW,
+    };
+    Ok(rustix::fs::utimensat(
+        rustix::fs::CWD,
+        build,
+        &rustix::fs::Timestamps {
+            last_access: now,
+            last_modification: now,
+        },
+        rustix::fs::AtFlags::empty(),
+    )?)
 }
 
 /// Waits for connections until the link is lost, and takes each in turn.
