@@ -780,13 +780,15 @@ mod tests {
     use std::io::Write;
     use std::sync::Arc;
 
-    /// Writes slowly, as a connection may, and keeps what it was given.
-    struct Slow(Vec<u8>);
+    /// Reads nothing of what the Source writes, as a connection that holds it
+    /// back, until told to; then keeps it all.
+    struct Held(crossbeam_channel::Receiver<()>, Vec<u8>);
 
-    impl Write for Slow {
+    impl Write for Held {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            self.0.extend_from_slice(bytes);
+            // Told once, by letting go of the other end.
+            let _ = self.0.recv();
+            self.1.extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
@@ -914,9 +916,11 @@ mod tests {
         }
     }
 
-    /// The Destination failing stops the scan at once, rather than once the
-    /// whole tree is scanned and sent: here, of 2,000 directories, over a
-    /// slow connection.
+    /// The Destination failing stops the scan, rather than the whole tree, of
+    /// 2,000 directories here, being scanned and sent. Nothing the Source
+    /// writes is read until it has stopped, so that, however slow the
+    /// machine, what it sent by then is what the pipe takes, and then all it
+    /// sends: a scan that went on would send the rest.
     #[test]
     fn the_destination_failing_stops_the_scan() {
         crate::test_support::within(
@@ -931,11 +935,11 @@ mod tests {
                     message: "x".into(),
                 })
                 .unwrap();
-                let mut written = Slow(Vec::new());
-                let started = std::time::Instant::now();
+                let (holding, held) = crossbeam_channel::bounded(0);
+                let mut written = Held(held, Vec::new());
                 // A few directories' records on the way at most, as on a
                 // slow connection.
-                let slow = crate::transport::pipes::Windows {
+                let small = crate::transport::pipes::Windows {
                     manifest: 4 << 10,
                     ..Default::default()
                 };
@@ -943,14 +947,14 @@ mod tests {
                     &mut answers.as_slice(),
                     &mut written,
                     &options(temp.path().as_os_str()),
-                    slow,
+                    small,
+                    move || drop(holding),
                 )
                 .unwrap_err();
-                assert!(started.elapsed() < std::time::Duration::from_secs(2));
                 assert_eq!(format!("{error:#}"), "the Destination failed: x");
                 // The Destination knows: it is not told back.
                 assert!(error.is::<Reported>());
-                let (controls, directories) = sent(&written.0);
+                let (controls, directories) = sent(&written.1);
                 assert_eq!(controls, []);
                 assert!(directories < 200, "{directories} directories sent");
             },

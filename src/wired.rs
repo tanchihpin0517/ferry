@@ -83,21 +83,25 @@ pub fn source(
     writer: &mut (impl Write + Send),
     options: &source::Options,
 ) -> Result<source::Summary> {
-    source_within(reader, writer, options, Windows::default())
+    source_within(reader, writer, options, Windows::default(), || {})
 }
 
 /// As [`source`], the stream's pipes with `windows`: small ones, read back
 /// by a slow `writer`, hold the Source back as a slow connection does.
+/// `heard` runs once the Source has done with what the Destination says on
+/// control: as that ended, or once it has stopped for a failure it said.
 pub fn source_within(
     reader: &mut (impl Read + Send),
     writer: &mut (impl Write + Send),
     options: &source::Options,
     windows: Windows,
+    heard: impl FnOnce() + Send + 'static,
 ) -> Result<source::Summary> {
     let scope = Scope::new()?;
     let (mut ours, mut theirs) = pair(windows, &scope)?;
     let control = ours.writer(pipes::CONTROL);
-    let (reading, mux) = source::on_stream(&mut ours, control);
+    let (mut reading, mux) = source::on_stream(&mut ours, control);
+    reading.control = Box::new(Heard(reading.control, Some(heard)));
     let back = [
         (theirs.reader(pipes::MANIFEST), Back::Manifest),
         (theirs.reader(pipes::DATA), Back::Data),
@@ -114,6 +118,23 @@ pub fn source_within(
         let _ = ours.finish();
         result
     })
+}
+
+/// What a peer reads, and what runs as it lets go of it.
+struct Heard<F: FnOnce()>(Box<dyn Read + Send>, Option<F>);
+
+impl<F: FnOnce()> Read for Heard<F> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        self.0.read(into)
+    }
+}
+
+impl<F: FnOnce()> Drop for Heard<F> {
+    fn drop(&mut self) {
+        if let Some(heard) = self.1.take() {
+            heard();
+        }
+    }
 }
 
 /// The other peer's pipes, as its packets are fed to them.
