@@ -36,6 +36,12 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   processor has no AES instructions. Should a host's have none, it may be
   slower there: `Ciphers -aes128-gcm@openssh.com` in `~/.ssh/config` turns
   it off.
+- **A transfer starts about five round trips sooner:** a push of one file
+  over a round trip of 200 ms took 20 of them, and takes 15. The round trip
+  is timed while the servers start, and once, not again in each round of a
+  `--watch`, which is three round trips sooner; and a host alone in its
+  transfer, with this build there, becomes Ferry's monitor without waiting
+  for the client.
 
 ### Fixed
 

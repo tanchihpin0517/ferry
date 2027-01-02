@@ -439,7 +439,11 @@ fn watch_to_host(temp: &Path, seconds: &str, source: &Path, destination: &Path) 
             format!("host:{}", destination.display()).as_ref(),
         ],
         &temp.join("log"),
-        &[("FERRY_SSH", &ssh), ("FERRY_HOME", &temp.join("home"))],
+        &[
+            ("FERRY_SSH", &ssh),
+            ("FERRY_HOME", &temp.join("home")),
+            ("FERRY_TEST_BEAT_LOG", &temp.join("beats")),
+        ],
     )
 }
 
@@ -459,6 +463,10 @@ fn a_watch_to_a_host_carries_each_change_over() {
         destination.join("b").exists() && !destination.join("a").exists()
     });
     interrupt(&mut child, &log);
+    // The round trip, which does not change with a round, is timed once:
+    // three pings, whatever the rounds.
+    let beats = fs::read_to_string(temp.path().join("beats")).unwrap();
+    assert_eq!(beats.matches("client pinged").count(), 3, "{beats}");
 }
 
 #[test]

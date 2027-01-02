@@ -216,7 +216,7 @@ watcher 怎麼監看：
 - **每條連線各自帶 keepalive，帶不了的階段各加時限**，即 2026-10-26 之前的做法。連線之間互不牽連；但時限散在十幾處，每多一種連線或一個階段，都得記得補一個：有些就漏了，在一條無聲斷掉的連線上一直等下去。
 - **每個行程一個 monitor。** 每個 server 有自己的 Scope 樹與心跳。改成每個地方一個，server 是它的 worker，少一層。
 - **host 的 monitor 啟動的東西不依賴它**，即 2026-10-26 之前 launcher 的原則。失去連線時留在 host 上執行的東西就一直留著；monitor 停下它啟動的東西，才收拾得掉。
-- **monitor 出現之前，讓 host 盡量不等 client。** client 在第一個腳本裡就給 host 決定所需的一切，由 host 自己下載、安裝、成為 monitor，只有上傳時才等。省下的是幾個來回，到 nano4 每個約 40 ms，相對那裡一個 session 的 1 到 2 秒很小；上傳仍要靠兩個方向的心跳；而且沒有 `--yes` 時，會改變何時問使用者。要啟動更快，可以和健康分開來做。
+- **monitor 出現之前，讓 host 盡量不等 client。** client 在第一個腳本裡就給 host 決定所需的一切，由 host 自己下載、安裝、成為 monitor，只有上傳時才等。省下的是幾個來回，到 nano4 每個約 40 ms，相對那裡一個 session 的 1 到 2 秒很小；上傳仍要靠兩個方向的心跳；而且沒有 `--yes` 時，會改變何時問使用者。要啟動更快，可以和健康分開來做。其中只有最後一步在 2027-01-02 做了，而且只在不必問、也不必安裝時：傳輸唯一的 host 已有這個 build，就不等 client，自己成為 monitor。
 - **生命線不用標準錯誤。** 另一個描述元，例如 3 號，會被 `sudo` 的 `closefrom` 關掉，它的 `-C` 要 sudoers 設了 `closefrom_override` 才能用。Linux 的 `PR_SET_PDEATHSIG` 在 `sudo` 這個 setuid 程式啟動時就被清掉，macOS 也沒有。管道在 macOS 上沒辦法安靜地等：讀端不在了，只告訴等著寫的一方，而等寫的一方平常就一直被叫醒。
 - **client 攔下 Ctrl-Z**，停下之前先叫每個 host 的 monitor 不要判斷它的沉默。這樣停住時，若連線無聲斷掉，host 上它啟動的東西就沒有人結束。所以 client 停住超過 30 秒，傳輸就失敗，和 rsync 不同，rsync 預設沒有逾時。
 

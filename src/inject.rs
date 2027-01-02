@@ -36,7 +36,8 @@
 //!   it makes it, before anything goes on it, as a dropped connection would.
 //! - `FERRY_TEST_BEAT_LOG=<path>`: each heartbeat on a link, as it is sent
 //!   and as it is heard, at either end, noted in that file as `client sent`,
-//!   `host heard` and so on, with the time on the monotonic clock, which
+//!   `host heard` and so on, and each ping of the client's, as `client
+//!   pinged`, with the time on the monotonic clock, which
 //!   every process on one machine shares: for its delay behind the data to
 //!   be measured, both ends on one machine, the network between simulated.
 //! - `FERRY_TEST_REMOVE_DEPTH=<directories>`: how deep a tree is deleted,
