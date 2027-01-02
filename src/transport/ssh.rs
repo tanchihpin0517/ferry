@@ -6,7 +6,7 @@
 //! terminal, because `ssh` reads it from there rather than from its input.
 
 use std::fs::{self, DirBuilder};
-use std::io::{self, Read};
+use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -32,15 +32,22 @@ const CONTROL_SOCKET_SUFFIX: usize = 1 + 40 + 17;
 pub struct Ssh {
     host: String,
     options: Vec<String>,
+    /// More options, for each `ssh` that goes through the master; see
+    /// [`THROUGH_MASTER`].
+    through_master: Vec<String>,
 }
 
 /// What your own SSH configuration sets for a host, as `ssh -G` reads it.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Configured {
     /// A ControlMaster: then Ferry shares it, rather than starting its own.
     pub yours: bool,
     /// A `ConnectTimeout` of your own, which Ferry keeps.
     pub connect_timeout: bool,
+    /// A `ProxyJump`, or a `CanonicalizeHostname`: a `ProxyCommand` takes
+    /// the place of the first, and stops the second, either of which may
+    /// change what `%C` and the like in `ControlPath` stand for.
+    pub renamed_by_proxy: bool,
 }
 
 /// Options for every `ssh` Ferry runs, whatever the configuration says:
@@ -54,11 +61,29 @@ const SESSION_OPTIONS: [&str; 4] = [
     "ForwardX11=no",
 ];
 
+/// Options for every `ssh` that goes through the master, so that it never
+/// logs in by itself, which would be a second connection to the host, maybe
+/// to another machine, and may ask for a password: `ssh` connects itself
+/// where the master is gone, or refuses it a session, as `sshd` does past
+/// its `MaxSessions`, and where the configuration says `ControlMaster yes`.
+/// It is no master, has no way to prove who it is, and asks nothing. With
+/// [`NO_CONNECTION`], it does not even connect.
+const THROUGH_MASTER: [&str; 3] = [
+    "ControlMaster=no",
+    "PreferredAuthentications=none",
+    "BatchMode=yes",
+];
+
+/// The option that has an `ssh` connect to nothing: what it would connect
+/// through ends at once.
+const NO_CONNECTION: &str = "ProxyCommand=false";
+
 impl Ssh {
     /// The SSH connection to `host`: it shares your own ControlMaster, if
     /// you have one, and has one of Ferry's own otherwise. A login gives up
-    /// after 10 s, unless your configuration says otherwise.
-    pub fn new(host: &str, configured: Configured) -> Result<Self> {
+    /// after 10 s, unless your configuration says otherwise. What it asks
+    /// `ssh` meanwhile ends as `scope` does.
+    pub fn new(host: &str, configured: Configured, scope: &Scope) -> Result<Self> {
         let mut options: Vec<String> = SESSION_OPTIONS
             .iter()
             .flat_map(|option| ["-o".to_owned(), (*option).to_owned()])
@@ -69,9 +94,21 @@ impl Ssh {
         if !configured.yours {
             options.extend(control_options()?);
         }
+        let mut through: Vec<String> = THROUGH_MASTER.map(str::to_owned).into();
+        if !configured.renamed_by_proxy {
+            through.push(NO_CONNECTION.to_owned());
+        } else if let Some(path) = control_path(host, &options, scope)? {
+            // The master's socket, as the `ssh` that starts it names it.
+            through.push(format!("ControlPath=\"{path}\""));
+            through.push(NO_CONNECTION.to_owned());
+        }
         Ok(Self {
             host: host.to_owned(),
             options,
+            through_master: through
+                .into_iter()
+                .flat_map(|option| ["-o".to_owned(), option])
+                .collect(),
         })
     }
 
@@ -82,13 +119,13 @@ impl Ssh {
     /// A command that runs `script` with `sh` on the host. `FERRY_SSH`, if
     /// set, names the program to run instead of `ssh`, with options of its
     /// own, as rsync's `RSYNC_RSH` does; it is given `ssh`'s arguments after
-    /// them. It goes through the master, logged in already, and so reads
-    /// nothing from the terminal: it is in a process group of its own, so
+    /// them. It goes through the master, logged in already, or fails, and so
+    /// reads nothing from the terminal: it is in a process group of its own, so
     /// that a Ctrl-C reaches the client alone, which stops what it carries
     /// in order.
     pub fn script(&self, script: &str) -> Command {
         use std::os::unix::process::CommandExt;
-        let mut command = self.ssh(&["-T"]);
+        let mut command = self.through_master(&["-T"]);
         command.arg(shell::sh_command(script)).process_group(0);
         command
     }
@@ -98,7 +135,7 @@ impl Ssh {
     /// process group of its own, as [`Ssh::script`]'s.
     pub fn forward(&self, socket: &str) -> Command {
         use std::os::unix::process::CommandExt;
-        let mut command = self.ssh(&["-W", socket]);
+        let mut command = self.through_master(&["-W", socket]);
         command.process_group(0);
         command
     }
@@ -111,7 +148,7 @@ impl Ssh {
 
     /// A command that succeeds once the ControlMaster is up.
     pub fn check(&self) -> Command {
-        self.ssh(&["-O", "check"])
+        self.through_master(&["-O", "check"])
     }
 
     /// The same as `hold`, but never asking: it fails where a login would
@@ -121,8 +158,20 @@ impl Ssh {
     }
 
     fn ssh(&self, arguments: &[&str]) -> Command {
+        self.ssh_with(&[], arguments)
+    }
+
+    /// An `ssh` that reaches the host through the master, or not at all.
+    fn through_master(&self, arguments: &[&str]) -> Command {
+        self.ssh_with(&self.through_master, arguments)
+    }
+
+    /// An `ssh` with `first` before the options every one has: `ssh` keeps
+    /// the first it is given of each.
+    fn ssh_with(&self, first: &[String], arguments: &[&str]) -> Command {
         let mut command = program();
         crate::interrupt::unblock_in_child(&mut command)
+            .args(first)
             .args(&self.options)
             .args(arguments)
             .arg("--")
@@ -184,49 +233,81 @@ fn words(value: &str) -> Option<Vec<String>> {
 /// nothing, where it cannot be read. It may take long, as a `Match exec` of
 /// yours runs a command: once `scope` ends, it is ended, and this fails.
 pub fn configured(host: &str, scope: &Scope) -> Result<Configured> {
-    let mut command = program();
-    crate::interrupt::unblock_in_child(&mut command)
-        .args(["-G", "--", host])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let Ok(mut child) = Child::spawn(&mut command, None) else {
+    let Some(read) = Read::with(host, &[], scope)? else {
         return Ok(Configured::default());
     };
-    let mut output = child.stdout.take().expect("piped");
-    let mut said = Vec::new();
-    let read = loop {
-        let waited = scope.wait(&output, PollFlags::IN, None, State::Work);
-        if let Err(error) = waited {
-            break Err(error);
-        }
-        let mut part = [0; 8192];
-        match output.read(&mut part) {
-            Ok(0) => break Ok(()),
-            Ok(read) => said.extend_from_slice(&part[..read]),
-            Err(error) => break Err(error),
-        }
-    };
-    if read.is_err() {
-        child.kill();
-    }
-    let status = child.wait();
-    scope.check()?;
-    if read.is_err() || !status.success() {
-        return Ok(Configured::default());
-    }
-    let options = String::from_utf8_lossy(&said);
-    let option = |name: &str| {
-        options.lines().find_map(|line| {
-            let (key, value) = line.split_once(' ')?;
-            (key == name).then(|| value.trim().to_owned())
-        })
+    let set = |name: &str| {
+        read.option(name)
+            .is_some_and(|value| !["false", "no", "none"].contains(&value))
     };
     Ok(Configured {
-        yours: option("controlmaster").is_some_and(|value| value != "false" && value != "no")
-            && option("controlpath").is_some_and(|value| value != "none"),
-        connect_timeout: option("connecttimeout").is_some_and(|value| value != "none"),
+        yours: set("controlmaster") && set("controlpath"),
+        connect_timeout: set("connecttimeout"),
+        renamed_by_proxy: set("proxyjump") || set("canonicalizehostname"),
     })
+}
+
+/// The options that apply to a host, as `ssh -G` reads them, a line each.
+struct Read(String);
+
+impl Read {
+    /// The options an `ssh` given `arguments` has for `host`; none where
+    /// they cannot be read. Once `scope` ends, it is ended, and this fails.
+    fn with(host: &str, arguments: &[String], scope: &Scope) -> Result<Option<Self>> {
+        let mut command = program();
+        crate::interrupt::unblock_in_child(&mut command)
+            .args(arguments)
+            .args(["-G", "--", host])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = Child::spawn(&mut command, None) else {
+            return Ok(None);
+        };
+        let mut output = child.stdout.take().expect("piped");
+        let mut said = Vec::new();
+        let read = loop {
+            let waited = scope.wait(&output, PollFlags::IN, None, State::Work);
+            if let Err(error) = waited {
+                break Err(error);
+            }
+            let mut part = [0; 8192];
+            match output.read(&mut part) {
+                Ok(0) => break Ok(()),
+                Ok(read) => said.extend_from_slice(&part[..read]),
+                Err(error) => break Err(error),
+            }
+        };
+        if read.is_err() {
+            child.kill();
+        }
+        let status = child.wait();
+        scope.check()?;
+        if read.is_err() || !status.success() {
+            return Ok(None);
+        }
+        Ok(Some(Self(String::from_utf8_lossy(&said).into_owned())))
+    }
+
+    /// The value of the option `name`, in lower case, if it has one.
+    fn option(&self, name: &str) -> Option<&str> {
+        self.0.lines().find_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then(|| value.trim())
+        })
+    }
+}
+
+/// The path of the control socket of an `ssh` to `host` given `options`, as
+/// `ssh -G` says it, every `%` in it filled in; none from an `ssh` whose
+/// `-G` leaves one as it is.
+fn control_path(host: &str, options: &[String], scope: &Scope) -> Result<Option<String>> {
+    let read = Read::with(host, options, scope)?;
+    Ok(read.and_then(|read| {
+        read.option("controlpath")
+            .filter(|path| *path != "none" && !path.contains(['%', '"']))
+            .map(str::to_owned)
+    }))
 }
 
 /// Options for a ControlMaster of Ferry's own: the first `ssh` becomes the
@@ -286,22 +367,23 @@ pub(crate) fn private_directory(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The SSH connection to a host whose configuration sets `configured`.
+    fn to_host(configured: Configured) -> Ssh {
+        Ssh::new("h", configured, &Scope::new().unwrap()).unwrap()
+    }
+
     /// Ferry's own master gives up on a host that stopped answering; yours
     /// is left as you set it.
     #[test]
     fn only_ferrys_own_master_gives_up_on_a_silent_host() {
         let has = |ssh: &Ssh, option: &str| ssh.options.iter().any(|given| given == option);
-        let own = Ssh::new("host", Configured::default()).unwrap();
+        let own = to_host(Configured::default());
         assert!(has(&own, "ServerAliveInterval=15"));
         assert!(has(&own, "ServerAliveCountMax=4"));
-        let yours = Ssh::new(
-            "host",
-            Configured {
-                yours: true,
-                ..Configured::default()
-            },
-        )
-        .unwrap();
+        let yours = to_host(Configured {
+            yours: true,
+            ..Configured::default()
+        });
         assert!(
             !yours
                 .options
@@ -320,7 +402,7 @@ mod tests {
                 yours,
                 ..Configured::default()
             };
-            let ssh = Ssh::new("h", configured).unwrap();
+            let ssh = to_host(configured);
             for command in [
                 ssh.script("true"),
                 ssh.forward("/s"),
@@ -348,12 +430,12 @@ mod tests {
     #[test]
     fn your_connect_timeout_is_kept() {
         let has = |ssh: &Ssh| ssh.options.iter().any(|given| given == "ConnectTimeout=10");
-        assert!(has(&Ssh::new("h", Configured::default()).unwrap()));
+        assert!(has(&to_host(Configured::default())));
         let configured = Configured {
             connect_timeout: true,
             ..Configured::default()
         };
-        assert!(!has(&Ssh::new("h", configured).unwrap()));
+        assert!(!has(&to_host(configured)));
     }
 
     /// With the options Ferry gives, `ssh` itself reads no `RemoteCommand`

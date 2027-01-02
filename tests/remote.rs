@@ -1315,6 +1315,143 @@ fn forwarding_ssh(temp: &Path, before: &str) -> PathBuf {
     path
 }
 
+/// A fake `ssh` that reads its options as the system's `ssh` does, from the
+/// configuration in `config`, and logs each run's arguments, one a line, an
+/// empty line after each run; its master is up once an `ssh -N` ran, and it
+/// runs commands here.
+fn configured_ssh(temp: &Path, config: &str) -> PathBuf {
+    let file = temp.join("ssh-config");
+    fs::write(&file, config).unwrap();
+    script_ssh(
+        temp,
+        "configured-ssh",
+        &format!(
+            "for a in \"$@\"; do case \"$a\" in\n\
+             -G) exec ssh -F '{config}' \"$@\" ;;\n\
+             --) break ;;\n\
+             esac; done\n\
+             {{ printf '%s\\n' \"$@\" | head -n 40; echo; }} > '{temp}/run.'$$\n\
+             kind=\n\
+             while [ \"$1\" != -- ]; do kind=$1; shift; done\n\
+             shift 2\n\
+             case $kind in\n\
+             check) [ -e '{temp}/up' ]; exit ;;\n\
+             -N) : > '{temp}/up'; exit 0 ;;\n\
+             esac\n\
+             exec sh -c \"$1\"\n",
+            config = file.display(),
+            temp = temp.display(),
+        ),
+    )
+}
+
+/// The options each run of a [`configured_ssh`] was given, before `--`.
+fn options_given(temp: &Path) -> Vec<Vec<String>> {
+    fs::read_dir(temp)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("run."))
+        .map(|entry| {
+            fs::read_to_string(entry.path())
+                .unwrap()
+                .lines()
+                .take_while(|line| *line != "--")
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
+/// What the system's `ssh` makes of `options` for `host`, with the
+/// configuration `configured_ssh` left in `temp`: the value of each option,
+/// by its name in lower case.
+fn as_ssh_reads(
+    temp: &Path,
+    options: &[String],
+    host: &str,
+) -> std::collections::HashMap<String, String> {
+    let given = options
+        .windows(2)
+        .filter(|pair| pair[0] == "-o")
+        .flat_map(|pair| ["-o", pair[1].as_str()]);
+    let output = Command::new("ssh")
+        .arg("-F")
+        .arg(temp.join("ssh-config"))
+        .args(given)
+        .args(["-G", "--", host])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{options:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// Whether the system has an `ssh` that says what it reads, with `-G`.
+fn ssh_reads() -> bool {
+    Command::new("ssh")
+        .args(["-F", "none", "-G", "--", "nohost.invalid"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// What goes through the master can only go through it: should the master
+/// refuse it a session, `ssh` would log in by itself, over a second
+/// connection. It looks for the master where the `ssh` that logged in put
+/// it, though the configuration reaches the host through another, which `%C`
+/// stands for too.
+#[test]
+fn what_goes_through_the_master_never_logs_in_by_itself() {
+    if !ssh_reads() {
+        return;
+    }
+    for (name, config) in [
+        ("plain", "Host host\n  HostName 192.0.2.1\n"),
+        ("jump", "Host host\n  HostName 192.0.2.1\n  ProxyJump me@jump:33\n"),
+        (
+            "yours",
+            "Host host\n  HostName 192.0.2.1\n  ProxyJump jump\n  ControlMaster yes\n  \
+             ControlPath /tmp/mine-%C-%j\n  ControlPersist 60\n",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let ssh = configured_ssh(temp.path(), config);
+        let output = copy_without_terminal(temp.path(), ssh.to_str().unwrap(), &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {stderr}");
+        let runs = options_given(temp.path());
+        let (holding, through): (Vec<_>, Vec<_>) = runs
+            .iter()
+            .partition(|options| options.iter().any(|option| option == "-N"));
+        assert_eq!(holding.len(), 1, "{name}: {runs:?}");
+        // The checks, the first session, the link, the server, the stream.
+        assert!(through.len() >= 5, "{name}: {runs:?}");
+        let master = as_ssh_reads(temp.path(), holding[0], "host");
+        for (option, value) in [
+            ("preferredauthentications", "none"),
+            ("proxycommand", "false"),
+        ] {
+            let read = master.get(option).map(String::as_str);
+            assert_ne!(read, Some(value), "{name}");
+        }
+        for options in through {
+            let read = as_ssh_reads(temp.path(), options, "host");
+            assert_eq!(read["controlpath"], master["controlpath"], "{name}");
+            assert_eq!(read["controlmaster"], "false", "{name}");
+            assert_eq!(read["batchmode"], "yes", "{name}");
+            assert_eq!(read["preferredauthentications"], "none", "{name}");
+            assert_eq!(read["proxycommand"], "false", "{name}");
+        }
+    }
+}
+
 /// Runs `ferry copy` from `from` to `to` through `ssh`, with `environment`
 /// set, and returns how it went, and what the ssh logged: each run's kind
 /// and process ID. Given `FAKE_SUDO_LOG`, with `--remote-sudo`.
