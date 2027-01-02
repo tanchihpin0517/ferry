@@ -34,6 +34,9 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 - **A ControlMaster that hangs is given up on after 30 seconds,** and the
   transfer fails, saying so: Ferry waited for ever for the `ssh -O check`
   that asks it whether it is up.
+- **`--watch` with a host holds no more round after round.** Each round left
+  one file descriptor open, and one of many rounds would have run out of
+  them.
 
 ## [0.24.0] - 2026-11-20
 

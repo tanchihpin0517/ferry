@@ -60,11 +60,13 @@ struct Said {
 
 #[derive(Default)]
 struct SaidState {
-    /// How each ended, and what it said on standard error, or why it could
-    /// not be started, by its ID.
-    ended: HashMap<u32, std::result::Result<(ExitStatus, Vec<u8>), String>>,
+    /// How each ended, once it has, by its ID: of those a [`Launched`] is
+    /// there to ask for, and no others, as a watch starts servers round
+    /// after round.
+    ended: HashMap<u32, Option<EndedSo>>,
     /// The servers it started, as the client's monitor has them, by ID: told
-    /// what the monitor says of each.
+    /// what the monitor says of each, until it ended. Each holds a
+    /// descriptor.
     workers: HashMap<u32, Node>,
     /// The connection it is followed by ended: it says nothing more.
     gone: bool,
@@ -73,6 +75,21 @@ struct SaidState {
     broke: Option<String>,
     /// When the answer to each `Ping` came, by its ID.
     pongs: HashMap<u32, Instant>,
+}
+
+/// How something the monitor started ended, and what it said on standard
+/// error, or why it could not be started.
+type EndedSo = std::result::Result<(ExitStatus, Vec<u8>), String>;
+
+impl SaidState {
+    /// What `id` is ended `so`: kept for what waits for it, if anything
+    /// does. Returns the server it is, of which nothing more is said.
+    fn ended(&mut self, id: u32, so: EndedSo) -> Option<Node> {
+        if let Some(ended) = self.ended.get_mut(&id) {
+            *ended = Some(so);
+        }
+        self.workers.remove(&id)
+    }
 }
 
 /// The connection the monitor is followed by, as the client writes it: its
@@ -329,17 +346,17 @@ impl Monitor {
                     Ok(Message::NotStarted { id, reason }) => (id, Err(reason)),
                     _ => continue,
                 };
-                if let Some(worker) = worker(id) {
-                    match &ended {
-                        Ok((status, _)) => worker.ended(*status),
-                        Err(_) => worker.not_started(),
+                let status = ended.as_ref().ok().map(|(status, _)| *status);
+                // The client's monitor hears of it before what waits for it
+                // does.
+                let mut state = said.state.lock().expect("not poisoned");
+                if let Some(worker) = state.ended(id, ended) {
+                    match status {
+                        Some(status) => worker.ended(status),
+                        None => worker.not_started(),
                     }
                 }
-                said.state
-                    .lock()
-                    .expect("not poisoned")
-                    .ended
-                    .insert(id, ended);
+                drop(state);
                 said.changed.notify_all();
             };
             // Ended, or broken, the link says no more: its monitor is gone,
@@ -440,22 +457,21 @@ impl Monitor {
         let name = format!("the channel to {}", self.place);
         let mut wire = self.connect(under, &name)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        if let Some(worker) = worker {
-            self.said
-                .state
-                .lock()
-                .expect("not poisoned")
-                .workers
-                .insert(id, worker.clone());
+        {
+            let mut state = self.said.state.lock().expect("not poisoned");
+            state.ended.insert(id, None);
+            if let Some(worker) = worker {
+                state.workers.insert(id, worker.clone());
+            }
         }
-        protocol::send(&mut wire, &Message::Launch { id, what })
-            .and_then(|()| Ok(wire.write_all(first)?))
-            .with_context(|| format!("ask the monitor on {} to start a server", self.place))?;
-        let carrier = wire.take_carrier();
         let launched = Launched {
             id,
             monitor: Arc::clone(self),
         };
+        protocol::send(&mut wire, &Message::Launch { id, what })
+            .and_then(|()| Ok(wire.write_all(first)?))
+            .with_context(|| format!("ask the monitor on {} to start a server", self.place))?;
+        let carrier = wire.take_carrier();
         Ok((wire, Program::Launched { carrier, launched }))
     }
 }
@@ -514,10 +530,19 @@ pub enum Ran {
     NotStarted(String),
 }
 
-/// Something the monitor started, as the client waits for it to end.
+/// Something the monitor started, as the client waits for it to end: how it
+/// did is kept while this is.
 pub struct Launched {
     id: u32,
     monitor: Arc<Monitor>,
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.monitor.said.state.lock() {
+            state.ended.remove(&self.id);
+        }
+    }
 }
 
 impl Launched {
@@ -537,16 +562,12 @@ impl Launched {
 
     /// Waits until the monitor says how it ended, or why it could not be
     /// started; as [`Launched::wait`].
-    fn ended(
-        &self,
-        carrier: &mut Option<Child>,
-        within: Option<Duration>,
-    ) -> Result<std::result::Result<(ExitStatus, Vec<u8>), String>> {
+    fn ended(&self, carrier: &mut Option<Child>, within: Option<Duration>) -> Result<EndedSo> {
         let said = &self.monitor.said;
         let due = within.map(|within| (Instant::now() + within, within));
         let mut state = said.state.lock().expect("not poisoned");
         loop {
-            if let Some(ended) = state.ended.remove(&self.id) {
+            if let Some(ended) = state.ended.get_mut(&self.id).and_then(Option::take) {
                 return Ok(ended);
             }
             if state.gone {
@@ -559,7 +580,7 @@ impl Launched {
             };
             let left = due.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                if let Some(worker) = state.workers.get(&self.id) {
+                if let Some(worker) = state.workers.remove(&self.id) {
                     worker.not_started();
                 }
                 bail!(
@@ -604,5 +625,32 @@ impl Launched {
                 self.monitor.place
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing is kept of a server that ended, but how it did, and that
+    /// only while something may ask.
+    #[test]
+    fn nothing_is_kept_of_what_ended() {
+        let mut state = SaidState::default();
+        let ended = || Ok((ExitStatus::from_raw(0), Vec::new()));
+        for id in 0..2 {
+            state.workers.insert(id, Node::detached().unwrap());
+        }
+        // The first is asked after; the second no more.
+        state.ended.insert(0, None);
+        for id in 0..2 {
+            assert!(state.ended(id, ended()).is_some());
+        }
+        assert!(state.workers.is_empty());
+        assert_eq!(state.ended.keys().collect::<Vec<_>>(), [&0]);
+        assert!(state.ended[&0].is_some());
+        // Said again, or of what was no server, it is no one's.
+        assert!(state.ended(7, ended()).is_none());
+        assert_eq!(state.ended.len(), 1);
     }
 }

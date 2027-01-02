@@ -490,3 +490,80 @@ fn a_watch_whose_connection_drops_ends() {
     let said = fs::read_to_string(&log).unwrap();
     assert!(said.contains("host: the connection to it ended"), "{said}");
 }
+
+/// What each of Ferry's processes that lasts holds: how many descriptors,
+/// and threads, by process ID, from `root` down, `/proc` as it is now.
+#[cfg(target_os = "linux")]
+fn held(root: u32) -> std::collections::BTreeMap<u32, (usize, usize)> {
+    let parents: Vec<(u32, u32)> = fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| {
+            let pid = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (_, rest) = stat.rsplit_once(')')?;
+            Some((pid, rest.split_whitespace().nth(1)?.parse().ok()?))
+        })
+        .collect();
+    let mut ours = vec![root];
+    let mut at = 0;
+    while let Some(&parent) = ours.get(at) {
+        ours.extend(parents.iter().filter(|(_, of)| *of == parent).map(|p| p.0));
+        at += 1;
+    }
+    let count = |path: String| fs::read_dir(path).map_or(0, Iterator::count);
+    ours.into_iter()
+        .map(|pid| {
+            let held = (
+                count(format!("/proc/{pid}/fd")),
+                count(format!("/proc/{pid}/task")),
+            );
+            (pid, held)
+        })
+        .collect()
+}
+
+/// However many rounds a watch of a host has, nothing it holds grows: not
+/// the client's descriptors and threads, nor those of Ferry's monitor, or
+/// the watcher. One descriptor kept for each round would end a watch that
+/// lasts for days, out of them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_watch_of_a_host_holds_no_more_round_after_round() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let destination = temp.path().join("destination");
+    let log = temp.path().join("log");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "0").unwrap();
+    let mut child = watch_to_host(temp.path(), "0", &source, &destination);
+    let root = child.id();
+    let round = |number: usize| {
+        let content = "x".repeat(number + 1);
+        fs::write(source.join("a"), &content).unwrap();
+        until("a round", &log, || {
+            read(&destination.join("a")).as_deref() == Some(&content)
+        });
+    };
+    (0..3).for_each(round);
+    // Between rounds, once what ran in one is gone: what stays the same for
+    // a while.
+    let settled = || {
+        let mut last = held(root);
+        let mut since = Instant::now();
+        until("a round's end", &log, || {
+            let now = held(root);
+            if now != last {
+                last = now;
+                since = Instant::now();
+            }
+            since.elapsed() > Duration::from_millis(500)
+        });
+        last
+    };
+    let before = settled();
+    (3..13).for_each(round);
+    let after = settled();
+    assert!(before.len() > 2, "{before:?}");
+    assert_eq!(before, after, "descriptors and threads, by process");
+    interrupt(&mut child, &log);
+}
