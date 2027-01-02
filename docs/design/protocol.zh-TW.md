@@ -256,7 +256,7 @@ pipe 上的每筆記錄是長度（varint）加 postcard 編碼；一筆最多�
 
 | 編號 | pipe | 方向 | 攜帶 | 窗口 |
 |---|---|---|---|---|
-| 0 | control | 雙向 | client 的 `Proceed` 與 `Snapshot`；server 每秒的 metrics 與 stream 送收了多少、它的 snapshot、它的失敗，以及它的 peer 做完了 | 無 |
+| 0 | control | 雙向 | client 的 `Proceed`、`Snapshot` 與 `Streams`；server 每秒的 metrics 與 stream 送收了多少、它的 snapshot、它的 stream 到了沒有與開始了沒有、它的失敗，以及它的 peer 做完了 | 無 |
 | 1 | reports | server → client | 計數、dry run 列出的路徑、警告、佇列、正在傳的檔案、最近刪除的、thread 在忙什麼、等級；最後是 profile | 1 MiB |
 
 **stream**
@@ -330,6 +330,7 @@ packet 是 `[type：1 個位元組][長度：4 個位元組，little-endian][pay
 | `Proceed { guard, streams }` | client → server | 可以繼續：它絕不能進入或刪除什麼，以及有幾條 stream |
 | `Error { message }` | server → client，作為回覆；peer → peer，在 stream 上 | 送的一方失敗了，停下 |
 | `Snapshot` | client → server | 它的 thread 停在哪裡 |
+| `Streams` | client → server | 它的 stream 到了沒有，在某條 stream 的 channel 結束或遲到時問 |
 | `Unreadable { reason }` | server → client | Source 因為讀不到它的 root 而拒絕 `Hello`，然後結束；client 以 23 結束 |
 
 `Control` 還有 `Done`，沒有東西送它：Destination 做完走 answers，server 做完以 report 走它的 control pipe。
@@ -371,7 +372,7 @@ packet 是 `[type：1 個位元組][長度：4 個位元組，little-endian][pay
 | `Awaiting { ids }` | monitor → client | 被叫停之後，它還在等什麼 |
 | `Look`、`Looked { id, outside }` | client → monitor，回覆 | 它啟動的從外面看起來怎樣 |
 
-**`Report`**，server 給 client：在它的 control pipe 上，每秒的 `Metrics` 與 `Carried`，以及 `Joined`（它的 stream 都到了）、`Started`（每條都開始了）、`Snapshot`、`Failed` 與 `Done`；在它的 reports pipe 上，`Counts`、`Listed`、`Said`、`Queues`、`Transferring`、`Deleted`、`Busy`、`Levels`，最後是 `Profile`。watcher 的，在它的 control pipe 上：`Watching`、`Changed`，以及 `Unwatched { path, why }`。`Round` 與 `Waiting`，即 watch 的一輪開始，以及兩輪之間在等什麼，是 client 自己給顯示用的，和 `Busy`、`Levels` 一樣，不經過任何連線。
+**`Report`**，server 給 client：在它的 control pipe 上，每秒的 `Metrics` 與 `Carried`，以及 `Joined`（它的 stream 都到了）、`Started`（每條都開始了）、`Lacking`（沒有全到時對 `Streams` 的回答）、`Snapshot`、`Failed` 與 `Done`；在它的 reports pipe 上，`Counts`、`Listed`、`Said`、`Queues`、`Transferring`、`Deleted`、`Busy`、`Levels`，最後是 `Profile`。watcher 的，在它的 control pipe 上：`Watching`、`Changed`，以及 `Unwatched { path, why }`。`Round` 與 `Waiting`，即 watch 的一輪開始，以及兩輪之間在等什麼，是 client 自己給顯示用的，和 `Busy`、`Levels` 一樣，不經過任何連線。
 
 ## pipe 攜帶什麼
 

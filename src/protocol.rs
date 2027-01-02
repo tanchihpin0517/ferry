@@ -168,6 +168,10 @@ pub enum Control {
     /// The client asks a server, on its control connection, where its
     /// threads are; it answers there with a snapshot report.
     Snapshot,
+    /// The client asks a server, on its control connection, whether its
+    /// streams came, as a channel of one ended, or is late: the server says
+    /// there if not all did.
+    Streams,
     /// A Source refuses the client's Hello, as its root cannot be read, and
     /// exits: the client exits as rsync does for such a SOURCE.
     Unreadable { reason: String },

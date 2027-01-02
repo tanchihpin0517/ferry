@@ -1020,11 +1020,15 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   to a server, which waits for its streams with no time of its own, and has
   nothing that would break: so each server says on its control connection
   when all its streams came, and when each started, which means that the
-  other has them too. Until one of them says so of a server, a stream's
-  channel to it that ends fails the transfer, as does one not through
-  within the silence, and the failure names the channel, whatever the other
-  server, which sees the stream end, said first; and a server without its
-  streams is told it is over as the transfer ends, as the watcher is. A
+  other has them too. Where a stream's channel to a server ends, or is not
+  through within the silence, before one of them was heard to say so of that
+  server, the client asks the server, which says if it lacks any: then the
+  transfer fails, and the failure names the channel, whatever the other
+  server, which sees the stream end, said first. The channel's end alone
+  says nothing, as it comes by another way than what the server says: a
+  small transfer may be done, and its channels end, before a client held up
+  reads the first word of it. And a server without its streams is told it is
+  over as the transfer ends, as the watcher is. A
   channel not through yet is killed as the transfer ends, for whatever
   reason: it holds nothing that could be lost. The one exception is a
   stream with `--remote-join` to or from this machine, which is a session

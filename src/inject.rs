@@ -29,7 +29,8 @@
 //! - `FERRY_TEST_BUILD_USED=<seconds>`: how often a host's monitor marks the
 //!   build it runs used, instead of 10 minutes.
 //! - `FERRY_TEST_STALL=<role>`: each stage of that role waits 5 s as it
-//!   starts, as one held up would; `signals`, the thread that takes them,
+//!   starts, as one held up would; `follow`, each of the client's that read what a server
+//!   says, which is heard late then; `signals`, the thread that takes them,
 //!   so that a signal waits meanwhile; `signal-taken`, the same thread once
 //!   it has taken a signal, before it does anything about it.
 //! - `FERRY_TEST_STREAMS=<count>`: how many streams the client makes

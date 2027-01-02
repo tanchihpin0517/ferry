@@ -483,7 +483,7 @@ messages on control and the reports are [packets](#messages).
 
 | Number | Pipe | Direction | Carries | Window |
 |---|---|---|---|---|
-| 0 | control | both | the client's `Proceed` and `Snapshot`; the server's metrics and what the stream carried, every second, its snapshot, its failure, and that its peer is done | none |
+| 0 | control | both | the client's `Proceed`, `Snapshot` and `Streams`; the server's metrics and what the stream carried, every second, its snapshot, whether its streams came and started, its failure, and that its peer is done | none |
 | 1 | reports | server → client | counts, the paths a dry run lists, warnings, queues, the files being transferred, the latest deleted, what the threads are busy with, levels; last, the profile | 1 MiB |
 
 **A stream**
@@ -619,6 +619,7 @@ before the pipes, and are not used again.
 | `Proceed { guard, streams }` | client → server | it may go on: what it must never go into or delete, and how many streams come |
 | `Error { message }` | server → client, as its answer; peer → peer, on the stream | the sender failed, and stops |
 | `Snapshot` | client → server | where are its threads |
+| `Streams` | client → server | whether its streams came, as a channel of one ended, or is late |
 | `Unreadable { reason }` | server → client | a Source refuses the `Hello`, as its root cannot be read, and exits; the client exits with 23 |
 
 `Control` also has `Done`, which nothing sends: a Destination's being done
@@ -663,10 +664,11 @@ goes in the answers, a server's on its control pipe as a report.
 
 **`Report`**, from a server to the client: on its control pipe, `Metrics`
 and `Carried`, every second, `Joined`, its streams having come, `Started`,
-each having started, `Snapshot`, `Failed` and `Done`; on its reports pipe, `Counts`, `Listed`, `Said`, `Queues`, `Transferring`,
-`Deleted`, `Busy`, `Levels`, and last `Profile`. The watcher's, on its
-control pipe: `Watching`, `Changed`, and `Unwatched { path, why }`.
-`Round` and `Waiting`, a watch's round starting and what it waits for
+each having started, `Lacking`, the answer to `Streams` where not all came,
+`Snapshot`, `Failed` and `Done`; on its reports pipe, `Counts`, `Listed`,
+`Said`, `Queues`, `Transferring`, `Deleted`, `Busy`, `Levels`, and last
+`Profile`. The watcher's, on its control pipe: `Watching`, `Changed`, and
+`Unwatched { path, why }`. `Round` and `Waiting`, a watch's round starting and what it waits for
 between rounds, are the client's own, for its display, as `Busy` and
 `Levels` are, and go on no connection.
 
