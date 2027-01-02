@@ -683,10 +683,10 @@ the host's one session, before that becomes Ferry's monitor:
    for the host's platform, from GitHub Releases, with `curl` or `wget`,
    checked against the SHA-256 that the release's `SHA256SUMS` lists for
    it, which the client fetches and keeps in `~/.ferry/releases/<version>/`.
-   Where the host cannot download it, or check it, the client downloads the
-   binary itself, checks it against the same list, keeps it there, and
-   uploads it over SSH instead, so the host needs neither network access
-   nor a toolchain. Releases are for Linux and macOS on x86_64 and aarch64;
+   Where the host cannot download it, or check it, or nothing comes for 20
+   seconds, the client downloads the binary itself, checks it against the
+   same list, keeps it there, and uploads it over SSH instead, so the host
+   needs neither network access nor a toolchain. Releases are for Linux and macOS on x86_64 and aarch64;
    on any other host, use `--remote-ferry`. The host installs a download or
    an upload only once its SHA-256, and an upload's size, match, and it
    runs there: one cut short installs nothing, and the next run installs it

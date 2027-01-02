@@ -111,6 +111,10 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   its Ferry there.** Another version installed on the host meanwhile, which
   removes old ones not used in the last hour, could remove the one the
   watch runs, and its next round failed.
+- **Ferry installs on a host that has `wget`, no `curl`, and a firewall
+  that drops its connections out.** The host's download went on until its
+  session was given up on, and the install failed, each time. It is now
+  given up on once nothing came for 20 seconds, and Ferry is uploaded.
 
 ## [0.24.0] - 2026-11-20
 

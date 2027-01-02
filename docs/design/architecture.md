@@ -974,8 +974,10 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   nothing moved for 60 seconds. Logging in has `ssh`'s own limits, and 30
   seconds for a ControlMaster that does not answer. A wait on a third party
   on the network has a floor on its progress: a download with `curl` gives
-  up after 10 seconds without connecting, or 30 below 1 KiB/s; with `wget`,
-  after 30 seconds of silence. A wait on a person is not timed; see below.
+  up after 10 seconds without connecting, or 30 below 1 KiB/s; and with
+  either tool, after 20 seconds in which nothing came, two thirds of the
+  silence, as the session hears nothing else of the client meanwhile and
+  would end first. A wait on a person is not timed; see below.
 - **A host's Liveness.** On the client, whether a host is there is said by
   one source at a time: while it logs in, `ssh`'s own limits; then the
   first session's lines, an `alive` among them every 5 seconds; then the
