@@ -170,7 +170,9 @@ not built yet, and is refused.
 
 On Ctrl-C, or `SIGTERM` or `SIGHUP`, Ferry stops: each server, on this
 machine and on each host, is told to, removes the temporary files of files
-not finished, and ends, and Ferry waits for them, saying what it still waits
+not finished, gives the directories it made writable to work in, which their
+owner may not write in, the permissions they had, and ends, and Ferry waits
+for them, saying what it still waits
 for once that takes over a second, and how each looks from outside; a
 second Ctrl-C within 3 seconds stops at once, and a later one says again
 what it waits for. The `ssh` Ferry started to hold each SSH connection is

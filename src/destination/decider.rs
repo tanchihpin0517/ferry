@@ -1057,7 +1057,7 @@ impl Decider {
             tell_deleted(&self.shown, &path, undeleted, commands)?;
             self.extras(path.clone(), directory, extras, unreadable, kept, commands)?;
         }
-        if self.run && done.let_in.is_some() {
+        if self.run && done.let_in {
             self.directories.mark_to_finish(&path);
         }
         if self.run {
@@ -2475,7 +2475,7 @@ mod tests {
             undeleted: Vec::new(),
             replacing: Vec::new(),
             unnamed: false,
-            let_in: None,
+            let_in: false,
             refused: false,
         }
     }

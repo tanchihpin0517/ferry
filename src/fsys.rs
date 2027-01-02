@@ -32,6 +32,16 @@ pub fn open_directory(parent: impl AsFd, name: &[u8]) -> io::Result<OwnedFd> {
     )?)
 }
 
+/// Opens the directory at `path` under `root`, a name at a time, refusing
+/// any symlink on the way.
+pub fn open_under(root: impl AsFd, path: &[u8]) -> io::Result<OwnedFd> {
+    let mut names = path.split(|&byte| byte == b'/');
+    let first = names.next().unwrap_or_default();
+    names.try_fold(open_directory(root, first)?, |directory, name| {
+        open_directory(directory, name)
+    })
+}
+
 /// Opens a transfer's root directory. The root path itself may be a symlink,
 /// as the user named it; nothing below it may.
 pub fn open_root(path: &OsStr) -> io::Result<OwnedFd> {

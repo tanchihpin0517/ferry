@@ -29,6 +29,7 @@ use rustix::fs::FileType;
 
 use crate::errors::{self, Met};
 use crate::fsys::{self, Elsewhere, Excluded, Keep, Listed, Protected};
+use crate::interrupt::{self, LetIn, Reached};
 use crate::profile::{self, State};
 use crate::protocol::FileKey;
 use crate::sorted::{self, Sorted, Spill};
@@ -173,9 +174,9 @@ struct Name {
 struct Node {
     name: Vec<u8>,
     path: Vec<u8>,
-    directory: OwnedFd,
-    /// Its permissions, if it was let into: given back if it stays.
-    let_in: Option<u32>,
+    directory: Arc<OwnedFd>,
+    /// If it was let into: given back its permissions if it stays.
+    let_in: Mutex<Option<LetIn>>,
     /// The directory it is in, taken when it is done with, so that no chain
     /// of them is dropped by recursion; none for one of the names given.
     parent: Mutex<Option<Arc<Node>>>,
@@ -360,8 +361,8 @@ struct Work<'a> {
 enum Entered {
     Removed,
     Opened {
-        directory: OwnedFd,
-        let_in: Option<u32>,
+        directory: Arc<OwnedFd>,
+        let_in: Option<LetIn>,
     },
     Elsewhere,
 }
@@ -468,14 +469,9 @@ impl<'a> Work<'a> {
             }
         }
         let entered = enter(parent, &task.name, self.keep);
-        if let Ok(Entered::Opened {
-            directory, let_in, ..
-        }) = &entered
-            && task.depth >= self.deepest
-        {
-            if let Some(mode) = let_in {
-                let _ = fsys::set_mode(directory, *mode);
-            }
+        if matches!(entered, Ok(Entered::Opened { .. })) && task.depth >= self.deepest {
+            // Given back its permissions, if it was let into.
+            drop(entered);
             // Said of the name given, rather than by a path as long.
             removal.fail(b"", too_deep(self.deepest));
             return self.done_with(scope, task, Ok(Some(())));
@@ -494,7 +490,7 @@ impl<'a> Work<'a> {
                     name: task.name,
                     path: task.path,
                     directory,
-                    let_in,
+                    let_in: Mutex::new(let_in),
                     parent: Mutex::new(task.parent),
                     removal: task.removal,
                     depth: task.depth + 1,
@@ -665,8 +661,10 @@ impl<'a> Work<'a> {
                     stays = true;
                 }
             }
-            if stays && let Some(mode) = node.let_in {
-                let _ = fsys::set_mode(&node.directory, mode);
+            if let Some(let_in) = node.let_in.lock().expect("not poisoned").take()
+                && !stays
+            {
+                let_in.disarm();
             }
             let parent = node.parent.lock().expect("not poisoned").take();
             // Dropped before its directory, which nothing else then drops.
@@ -704,7 +702,10 @@ fn enter(parent: BorrowedFd, name: &[u8], keep: &Keep) -> io::Result<Entered> {
         Some(Kept::Elsewhere) => return Ok(Entered::Elsewhere),
         None => {}
     }
-    let (directory, let_in) = match fsys::open_directory_to_work_in(parent, name) {
+    let (directory, let_in) = match interrupt::let_in(
+        || fsys::open_directory_to_work_in(parent, name),
+        |opened| Reached::Open(Arc::clone(opened)),
+    ) {
         Ok(opened) => opened,
         // Not a directory, or a symlink to one: removed as it is.
         Err(error) if is_no_directory(&error) => {

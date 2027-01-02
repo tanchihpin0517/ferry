@@ -23,7 +23,7 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use rustix::fs::FileType;
@@ -32,6 +32,7 @@ use crate::fsys::Meta;
 use rustix::io::Errno;
 
 use crate::fsys::{self, Listed};
+use crate::interrupt::{self, LetIn, Reached};
 use crate::manifest::{self, Entry, FileId, Kind, Place, Timestamp};
 use crate::owners::Ownership;
 use crate::profile::{self, State};
@@ -169,8 +170,9 @@ pub struct Prepared {
     /// batch, the Source could not read, whose aliases are not deleted.
     pub unreadable: Vec<Vec<u8>>,
     /// On its first batch: its permissions were changed, to work in it, and
-    /// are to be set again; what they were, should it not be finished.
-    pub let_in: Option<u32>,
+    /// are to be set again; given back what they were, should it not be
+    /// finished.
+    pub let_in: Option<LetIn>,
     /// The directory is the Source's root: it was not gone into, and the
     /// transfer is to stop.
     pub refused: bool,
@@ -195,6 +197,8 @@ pub struct Tree {
 /// What a comparison goes by, the same for every directory.
 pub struct Comparing {
     root: Vec<u8>,
+    /// The root, once opened: what is let into under it is reached from it.
+    opened: OnceLock<Arc<OwnedFd>>,
     delete: bool,
     /// When, and where, what is held of a directory goes to disk.
     spill: Spill,
@@ -290,7 +294,7 @@ struct Frame {
     unreadable: Vec<Vec<u8>>,
     /// Its permissions were changed to work in it, from these, not yet said
     /// so.
-    let_in: Option<u32>,
+    let_in: Option<LetIn>,
     /// It is the Source's root, and was not gone into.
     refused: bool,
 }
@@ -343,6 +347,7 @@ impl Tree {
         Self {
             comparing: Arc::new(Comparing {
                 root,
+                opened: OnceLock::new(),
                 delete,
                 spill: Spill::default(),
                 let_in,
@@ -537,7 +542,7 @@ impl Comparing {
         let _on = profile::on(path);
         let let_in = self.let_in;
         let mut was_let_in = None;
-        let mut opening = |opened: io::Result<(OwnedFd, Option<u32>)>| {
+        let mut opening = |opened: io::Result<(Arc<OwnedFd>, Option<LetIn>)>| {
             opened.map(|(directory, changed)| {
                 was_let_in = changed;
                 directory
@@ -560,9 +565,14 @@ impl Comparing {
                 refused = true;
                 Opened::Missing
             } else if let_in {
-                open(|| opening(fsys::open_root_to_work_in(root)))
+                open(|| {
+                    opening(interrupt::let_in(
+                        || fsys::open_root_to_work_in(root),
+                        |root| Reached::Open(Arc::clone(root)),
+                    ))
+                })
             } else {
-                open(|| fsys::open_root(root))
+                open(|| fsys::open_root(root).map(Arc::new))
             }
         } else {
             let name = manifest::parent_and_name(path).map_or(path, |(_, name)| name);
@@ -583,10 +593,18 @@ impl Comparing {
                         refused = true;
                         Opened::Missing
                     }
-                    Opened::Open(directory) if let_in => {
-                        open(|| opening(fsys::open_directory_to_work_in(&**directory, name)))
+                    Opened::Open(directory) if let_in => open(|| {
+                        opening(interrupt::let_in(
+                            || fsys::open_directory_to_work_in(&**directory, name),
+                            |opened| match self.opened.get() {
+                                Some(root) => Reached::Under(Arc::clone(root), path.to_vec()),
+                                None => Reached::Open(Arc::clone(opened)),
+                            },
+                        ))
+                    }),
+                    Opened::Open(directory) => {
+                        open(|| fsys::open_directory(&**directory, name).map(Arc::new))
                     }
-                    Opened::Open(directory) => open(|| fsys::open_directory(&**directory, name)),
                 },
             }
         };
@@ -601,6 +619,9 @@ impl Comparing {
             refused,
         };
         if let Opened::Open(directory) = &frame.directory {
+            if path.is_empty() {
+                let _ = self.opened.set(Arc::clone(directory));
+            }
             let spill = &self.spill;
             match profile::wait(State::List, || {
                 sorted::list(&**directory, spill.limits, &spill.temp)
@@ -615,9 +636,9 @@ impl Comparing {
 }
 
 /// Opens a directory: missing if it is not there, or is not a directory.
-fn open(opening: impl FnOnce() -> io::Result<OwnedFd>) -> Opened {
+fn open(opening: impl FnOnce() -> io::Result<Arc<OwnedFd>>) -> Opened {
     match profile::wait(State::List, opening) {
-        Ok(directory) => Opened::Open(Arc::new(directory)),
+        Ok(directory) => Opened::Open(directory),
         Err(error) if is_missing(&error) => Opened::Missing,
         Err(error) => Opened::Failed(error.kind(), error.to_string()),
     }
@@ -1519,7 +1540,7 @@ mod tests {
             let top = tree
                 .batch(0, &place(b"", None), std::slice::from_ref(&entry), true)
                 .unwrap();
-            assert_eq!(top.let_in, None);
+            assert!(top.let_in.is_none());
             let locked = tree
                 .batch(1, &place(b"locked", Some(0)), &[], true)
                 .unwrap();
@@ -1530,12 +1551,12 @@ mod tests {
             )
             .unwrap();
             if let_in {
-                assert_eq!(locked.let_in, Some(0o000));
+                assert_eq!(locked.let_in.as_ref().map(LetIn::mode), Some(0o000));
                 assert_eq!(changed, 0o700);
                 let mut extras = locked.extras.unwrap().unwrap();
                 assert_eq!(extras.next_chunk(10).unwrap(), [(b"extra".to_vec(), false)]);
             } else {
-                assert_eq!(locked.let_in, None);
+                assert!(locked.let_in.is_none());
                 assert_eq!(changed, 0o000);
                 assert!(locked.directory.is_err());
                 assert!(locked.extras.unwrap().is_err());
