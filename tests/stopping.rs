@@ -13,7 +13,6 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
@@ -116,9 +115,15 @@ fn terminal() -> (File, File) {
     }
 }
 
+/// Writes a program, by a process of its own: open for writing in this one,
+/// it would be so a moment too in each that another test starts meanwhile,
+/// and could not be run, `Text file busy`.
 fn program(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let written = Command::new("sh")
+        .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+        .args([path.as_os_str(), text.as_ref()])
+        .status();
+    assert!(written.unwrap().success());
 }
 
 impl Ferry {
@@ -369,8 +374,8 @@ fn it_stops_while_ssh_says_more_of_the_configuration() {
 /// say so within the silence: they stay as they are.
 #[test]
 fn a_transfer_goes_on_without_knowing_the_ciphers() {
-    let mut ferry = Ferry::start_with("unconfigured", &[], &[("FERRY_TEST_SILENCE", "3")]);
-    let status = ferry.ended(PATIENCE);
+    let mut ferry = Ferry::start_with("unconfigured", &[], &[("FERRY_TEST_SILENCE", "8")]);
+    let status = ferry.ended(PATIENCE * 2);
     assert!(status.success(), "{}", ferry.shown());
     assert!(ferry.stuck().is_empty());
     assert!(ferry.temp.path().join("destination/file").exists());

@@ -682,6 +682,22 @@ const MASTER_WAIT: Duration = Duration::from_secs(30);
 /// How often a login is looked at, until its master is up.
 const LOOK: Duration = Duration::from_millis(100);
 
+/// How long the scope may take to end after an `ssh` that a signal ended,
+/// where a Ctrl-C ended both: the monitor is told of it first.
+const SIGNAL_WAIT: Duration = Duration::from_secs(2);
+
+/// A signal ended an `ssh`, as `status` says, if one did: a Ctrl-C in the
+/// terminal, which goes to it too, may have ended it before the monitor ends
+/// `scope`, which is waited for a while, so that it is not taken for an
+/// `ssh` that failed, and another run.
+fn stopped_with(status: std::process::ExitStatus, scope: &Scope) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    if status.signal().is_some() && !scope.sleep(SIGNAL_WAIT) {
+        scope.check()?;
+    }
+    Ok(())
+}
+
 /// How long an `ssh` told to end may take, before it is killed.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -700,6 +716,7 @@ fn master_up(mut check: Command, scope: &Scope, wait: Duration) -> Result<bool> 
     };
     let ended = check.wait_in(scope, Some(std::time::Instant::now() + wait));
     if let Ok(Some(status)) = ended {
+        stopped_with(status, scope)?;
         return Ok(status.success());
     }
     check.kill();
@@ -757,6 +774,7 @@ fn hold(
         if let Some(status) = holder.child.try_wait() {
             // Ended, it is no longer one to end on exit.
             drop(holder);
+            stopped_with(status, scope)?;
             if master || up()? {
                 // It left the master running in the background.
                 return Ok(None);
@@ -1754,6 +1772,36 @@ mod tests {
                 drop(control);
             },
         );
+    }
+
+    /// A Ctrl-C in the terminal may end an `ssh` before the monitor ends the
+    /// scope: that is no master not up, nor a login refused, and runs no
+    /// other. A signal of its own, the scope going on, is.
+    #[test]
+    fn an_ssh_a_ctrl_c_ended_says_nothing_of_the_master() {
+        let ended = || {
+            let mut command = Command::new("sh");
+            // No SIGINT, which a test run in the background may ignore.
+            command.args(["-c", "kill -KILL $$"]);
+            command
+        };
+        let stopping = || {
+            let scope = Scope::new().unwrap();
+            let ending = scope.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                ending.end("stopped, as asked");
+            });
+            scope
+        };
+        let error = master_up(ended(), &stopping(), MASTER_WAIT).unwrap_err();
+        assert!(error.to_string().contains("as asked"), "{error:#}");
+        let Err(error) = hold(|| Ok(false), ended(), true, &stopping(), MASTER_WAIT) else {
+            panic!("no master is up");
+        };
+        assert!(error.to_string().contains("as asked"), "{error:#}");
+        let scope = Scope::new().unwrap();
+        assert!(!master_up(ended(), &scope, MASTER_WAIT).unwrap());
     }
 
     #[test]
