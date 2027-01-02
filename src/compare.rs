@@ -60,7 +60,9 @@ impl Verdict {
 
 /// Entries the Destination has that the Source does not, in name order:
 /// names, and whether each is a directory; held within the bound, past it
-/// on disk, and read back a chunk at a time.
+/// on disk, and read back a chunk at a time. In a dry run, one may be a path
+/// under such a name, in the order its components' names have: its `/` is
+/// kept as a NUL, which no name has, and which sorts before all they have.
 pub struct Extras(Box<Keyed>);
 
 /// Some of a directory's extras, read back: names, and whether each is a
@@ -74,7 +76,13 @@ impl Extras {
 
     /// One more, whose name is after those before.
     pub fn push(&mut self, name: &[u8], is_directory: bool) -> io::Result<()> {
-        self.0.push(name, &[u8::from(is_directory)])
+        let is_directory = [u8::from(is_directory)];
+        if !name.contains(&b'/') {
+            return self.0.push(name, &is_directory);
+        }
+        let mut key = name.to_vec();
+        swap(&mut key, b'/', 0);
+        self.0.push(&key, &is_directory)
     }
 
     pub fn len(&self) -> usize {
@@ -90,8 +98,9 @@ impl Extras {
     pub fn next_chunk(&mut self, most: usize) -> io::Result<Chunk> {
         let mut chunk = Vec::new();
         while chunk.len() < most
-            && let Some((name, value)) = self.0.next_record()?
+            && let Some((mut name, value)) = self.0.next_record()?
         {
+            swap(&mut name, 0, b'/');
             chunk.push((name, value.first() == Some(&1)));
         }
         Ok(chunk)
@@ -125,6 +134,13 @@ impl Extras {
             extras.push(&name, is_directory).expect("in memory");
         }
         extras
+    }
+}
+
+/// Every `from` in `name` made `to`.
+fn swap(name: &mut [u8], from: u8, to: u8) {
+    for byte in name.iter_mut().filter(|byte| **byte == from) {
+        *byte = to;
     }
 }
 

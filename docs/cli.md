@@ -56,8 +56,8 @@ then; elsewhere, as on macOS or NFS, it is written to a temporary name beside
 it, and renamed into place. A symlink, file, or empty directory where a
 directory or file belongs is replaced. A directory with anything in it, where
 a file belongs, is left alone by `copy`: that file fails, and the rest is
-copied. `sync` removes the directory, with all it holds, and a dry run lists
-it as `deleting name/`.
+copied, and a dry run says the same. `sync` removes the directory, with all
+it holds, and a dry run lists it as `deleting name/`.
 
 SOURCE and DESTINATION themselves are looked at first, before anything
 changes. `sync` works only from a directory into a directory, or into a
@@ -317,8 +317,10 @@ as rsync's do, which match as rsync's match, decided on 2026-11-02:
 they match stays, and so does a directory that holds such, though the rest
 of what it holds is deleted, which a warning says; a file of SOURCE where
 DESTINATION has such a directory fails. `--delete-excluded` deletes it all,
-as rsync's does; `copy`, which deletes nothing, refuses it. A dry run lists
-none of what is left out, and counts what a run would delete.
+as rsync's does; `copy`, which deletes nothing, refuses it. A dry run warns
+and fails as the run would, lists none of what is left out, nor the
+directory that stays, but what in it would go, and counts what a run would
+delete.
 
 Refused before anything happens, with status 2: a pattern no path can
 match, one with an empty part, or `.` or `..` for one, such as `./build`
@@ -348,7 +350,7 @@ are not built.
 | `--fsync` | Not built yet: refused, with exit status 2. Ferry does not `fsync` what it writes; see [Synopsis](#synopsis) |
 | `--no-fsync` | Does nothing, as nothing is fsynced: taken so that a command line written for Ferry 0.16 or before, which synced unless given it, still runs. rsync has no such option |
 | `--numeric-ids` | Keep owners' numeric user and group IDs, instead of mapping them by name. As rsync's option of the same name |
-| `-x`, `--one-file-system` | Stay on the filesystem each root is on. The scan goes into no directory on another, a mount point: the mount point is copied, as a directory, but not what it holds, and what the Destination has in it is left as it is. `sync` deletes nothing in a directory on another filesystem than the Destination's root, nor such a directory; one that holds such a directory is kept, with it, and the rest of what it holds is deleted, which a warning says. A dry run lists that one as to be deleted all the same. Without `-x`, both go into mount points, as rsync's do. As rsync's `-x`, given once. rsync's `-xx`, which leaves mount points out altogether, so that `sync` deletes what the Destination has at their names, is not built: `-x` given twice is refused |
+| `-x`, `--one-file-system` | Stay on the filesystem each root is on. The scan goes into no directory on another, a mount point: the mount point is copied, as a directory, but not what it holds, and what the Destination has in it is left as it is. `sync` deletes nothing in a directory on another filesystem than the Destination's root, nor such a directory; one that holds such a directory is kept, with it, and the rest of what it holds is deleted, which a warning says, a dry run's as a run's. Without `-x`, both go into mount points, as rsync's do. As rsync's `-x`, given once. rsync's `-xx`, which leaves mount points out altogether, so that `sync` deletes what the Destination has at their names, is not built: `-x` given twice is refused |
 | `--modify-window SECONDS` | Count mtimes up to `SECONDS` apart as the same. `0`, the default, compares whole seconds; `2` suits FAT; `-1` compares nanoseconds too; no other negative number is taken. As rsync's option of the same name |
 | `-y`, `--yes` | Agree without asking to install Ferry on a host |
 | `--exclude PATTERN` | Leave out what PATTERN matches: neither copied nor, by `sync`, deleted. Each `--exclude`, `--include`, `--exclude-from` and `--include-from` is a rule, or rules, tried in the order given; see [What is left out](#what-is-left-out) |
@@ -418,8 +420,17 @@ deleting sub/stale/
 A directory it would delete is listed alone, not what it holds, but the
 summary counts all of it: to count, the dry run goes into each directory a
 run would delete, as rsync's dry run does, which on a large tree takes
-time. A directory it may not read counts as one, as only a run lets its
-owner in.
+time. Where a directory would stay, as it holds what the rules leave out,
+or, with `-x`, another filesystem, the dry run says so, as the run would,
+and lists what in it would go instead: `deleting old/gone.txt`. A directory
+it may not read counts as one, as only a run lets its owner in, and is
+taken to go.
+
+The exit status is the one the run would have, as far as it can be known
+without changing anything: an entry that would fail, as a file where a
+directory stays, is said, and not listed, and the dry run exits with 23.
+What only trying finds, as a permission refused or a drive full, it does not
+say.
 
 An unchanged tree prints nothing.
 

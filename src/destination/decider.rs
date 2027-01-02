@@ -36,7 +36,7 @@ use crate::report::{Count, Listed, Shown, ShownPath, Transfer};
 
 use super::MissingParent;
 use super::apply::Warned;
-use super::receive::{Announced, Compared};
+use super::receive::{Announced, Compared, Replacing};
 use super::rename::{RENAMING, Renamed};
 use super::write::{Batched, Job, Partial, Ready, Target};
 
@@ -329,6 +329,9 @@ pub(super) enum Event {
         entry: Entry,
         verdict: Verdict,
         warned: Warned,
+        /// In a dry run, of a file: why a run would fail it, its verdict then
+        /// that of one that could not be compared.
+        occupied: Option<String>,
     },
     /// A batch of the manifest, compared, in the manifest's order.
     Compared(Compared),
@@ -873,7 +876,8 @@ impl Decider {
                 entry,
                 verdict,
                 warned,
-            } => self.root(&entry, verdict, warned, commands)?,
+                occupied,
+            } => self.root(&entry, verdict, warned, occupied, commands)?,
             Event::Compared(done) => self.compared(done, commands)?,
             Event::Unlistable { path, announced } => {
                 if self.run {
@@ -982,10 +986,14 @@ impl Decider {
         entry: &Entry,
         verdict: Verdict,
         warned: Warned,
+        occupied: Option<String>,
         commands: &mut Vec<Command>,
     ) -> Result<()> {
         if !warned.is_empty() {
             commands.push(Command::Warn(warned));
+        }
+        if let Some(message) = occupied {
+            fail_file(entry.id, &self.root_shown, message, commands);
         }
         if self.run {
             if entry.kind == Kind::Directory {
@@ -1045,6 +1053,8 @@ impl Decider {
             let directory = done.directory.clone();
             let unreadable = std::mem::take(&mut done.unreadable);
             let kept = std::mem::take(&mut done.kept);
+            let undeleted = std::mem::take(&mut done.undeleted);
+            tell_deleted(&self.shown, &path, undeleted, commands)?;
             self.extras(path.clone(), directory, extras, unreadable, kept, commands)?;
         }
         if self.run && done.let_in.is_some() {
@@ -1054,7 +1064,7 @@ impl Decider {
             self.take_part(done, unnamed, commands)?;
         } else {
             let range = range(&done.entries);
-            list(done, &self.shown, commands);
+            list(done, &self.shown, commands)?;
             self.compared_range(range, commands);
         }
         // Its own are announced: it may be done once they are.
@@ -2077,9 +2087,9 @@ fn count(count: Count, amount: u64, commands: &mut Vec<Command>) {
 }
 
 /// Lists what a compared part would change, in a dry run, tells what could
-/// not be compared, and asks for what it needs; its directory's extras are
-/// dealt with apart, by [`Decider::extras`].
-fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) {
+/// not be compared, or would fail, and asks for what it needs; its
+/// directory's extras are dealt with apart, by [`Decider::extras`].
+fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) -> Result<()> {
     let Compared {
         path,
         entries,
@@ -2093,19 +2103,34 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) {
         unopened,
     } = verdicts;
     let mut listed = Vec::new();
+    let mut replacing = replacing.into_iter().peekable();
     for (entry, verdict) in entries.iter().zip(&verdicts) {
+        let child = || manifest::join(&path, &entry.name);
+        // In `sync`, a directory something else replaces is deleted, with
+        // all it holds, or what of it does not stay: said so, as a run would
+        // do.
+        if let Some(Replacing {
+            deleted, protected, ..
+        }) = replacing.next_if(|replaced| replaced.id == entry.id)
+        {
+            if protected {
+                bail!(will_not_delete(
+                    shown,
+                    &child(),
+                    &io::Error::other(crate::fsys::Protected).into()
+                ));
+            }
+            listed.extend(deleted.into_iter().map(|(lost, is_directory)| {
+                let lost = shown.path(&manifest::join(&path, &lost), is_directory);
+                Listed::to_delete(lost.into_bytes())
+            }));
+        }
         if !verdict.is_listed() {
             continue;
         }
-        let child = manifest::join(&path, &entry.name);
-        // In `sync`, a directory something else replaces is deleted, with
-        // all it holds: said so, as a run would do.
-        if replacing.contains(&entry.id) {
-            listed.push(Listed::to_delete(shown.path(&child, true).into_bytes()));
-        }
         listed.push(Listed::to_copy(
             shown
-                .path(&child, entry.kind == Kind::Directory)
+                .path(&child(), entry.kind == Kind::Directory)
                 .into_bytes(),
         ));
     }
@@ -2121,6 +2146,7 @@ fn list(done: Compared, shown: &Shown, commands: &mut Vec<Command>) {
         commands.push(Command::Listed(listed));
     }
     ask_for(&entries, &verdicts, &failed, commands);
+    Ok(())
 }
 
 /// A file failed, as `shown`: counted, reported, and the Source told.
@@ -2339,11 +2365,7 @@ fn what_failed(
         } = unmade;
         let means = errors::means(error, Met::Elsewhere);
         if !directory && means == Means::Protected {
-            bail!(
-                "will not delete {} to make {}: {error:#}",
-                shown.path(path, true).printable(),
-                shown.path(path, false).printable(),
-            );
+            bail!(will_not_delete(shown, path, error));
         }
         if means == Means::Stops {
             bail!(cannot_copy(shown, path, *directory, error));
@@ -2367,6 +2389,16 @@ fn why_failed(shown: &ShownPath, error: anyhow::Error) -> Result<String> {
         Means::Stops => Err(error.context(format!("write {shown}"))),
         _ => Ok(format!("{error:#}")),
     }
+}
+
+/// Why the transfer stops, as the directory in the way of what belongs at
+/// `path` is to be protected.
+fn will_not_delete(shown: &Shown, path: &[u8], error: &anyhow::Error) -> String {
+    format!(
+        "will not delete {} to make {}: {error:#}",
+        shown.path(path, true).printable(),
+        shown.path(path, false).printable(),
+    )
 }
 
 /// Why the transfer stops, as `path` could not be copied.
@@ -2440,7 +2472,8 @@ mod tests {
             extras: None,
             unreadable: Vec::new(),
             kept: Vec::new(),
-            replacing: HashSet::new(),
+            undeleted: Vec::new(),
+            replacing: Vec::new(),
             unnamed: false,
             let_in: None,
             refused: false,
@@ -2519,6 +2552,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         });
         let many = ASKED_AT_ONCE as FileId;
         let entries: Vec<Entry> = (1..=many)
@@ -2704,6 +2738,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let entries = sizes
@@ -2792,6 +2827,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         assert_eq!(
             on(&mut decider, root),
@@ -2885,6 +2921,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Same,
             warned: Vec::new(),
+            occupied: None,
         };
         assert_eq!(
             on(&mut decider, root),
@@ -2980,6 +3017,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         assert_eq!(
             on(&mut decider, root),
@@ -3006,7 +3044,11 @@ mod tests {
             (b"y".to_vec(), true),
         ])));
         part.kept = vec![b"K".to_vec()];
-        part.replacing = HashSet::from([1]);
+        part.replacing = vec![Replacing {
+            id: 1,
+            deleted: vec![(b"f".to_vec(), true)],
+            protected: false,
+        }];
         assert_eq!(
             on(&mut decider, Event::Compared(part)),
             [
@@ -3032,6 +3074,7 @@ mod tests {
             entry: entry(0, b"", Kind::File, 9),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         assert_eq!(
             on(&mut decider, root),
@@ -3129,6 +3172,7 @@ mod tests {
             entry: entry(0, b"", Kind::File, size),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         assert_eq!(on(&mut decider, Event::Ended), ["End"]);
@@ -3277,6 +3321,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         assert!(on(&mut decider, Event::Parts(vec![whole(5, 1)])).is_empty());
@@ -3373,6 +3418,7 @@ mod tests {
                 entry: directory(0, b""),
                 verdict: Verdict::Content,
                 warned: Vec::new(),
+                occupied: None,
             };
             decider.on(root);
             decider
@@ -3539,6 +3585,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         // Before its part is compared.
@@ -3565,6 +3612,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Same,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let entries = sizes
@@ -3621,6 +3669,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Same,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let mut part = compared(
@@ -3688,6 +3737,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Same,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let mut part = compared(
@@ -3728,6 +3778,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let part = compared(b"", vec![directory(1, b"d")], vec![Verdict::Content], true);
@@ -3856,6 +3907,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         let commands = timed(&mut decider, &mut took, root);
         answer(&mut decider, &mut took, commands);
@@ -3917,6 +3969,7 @@ mod tests {
             entry: directory(0, b""),
             verdict: Verdict::Content,
             warned: Vec::new(),
+            occupied: None,
         };
         decider.on(root);
         let part = compared(b"", vec![directory(1, b"d")], vec![Verdict::Content], true);

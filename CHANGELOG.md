@@ -15,6 +15,16 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 
 ## [Unreleased]
 
+### Changed
+
+- **A dry run fails, and warns, as the run would.** Where a directory with
+  anything in it is in the way of a file, `copy -n` says the file cannot be
+  copied and exits with 23; where the rules, or `-x`, keep something in a
+  directory `sync` would delete, or replace, `sync -n` says so, and lists
+  what in it would be deleted, rather than the directory, which stays.
+  Before, each was listed as if it would go well, with an exit status of 0,
+  and the run then failed, or kept it.
+
 ### Fixed
 
 - **A transfer whose channel to a host does not open fails, and says which

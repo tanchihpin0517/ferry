@@ -42,7 +42,7 @@ Ferry 與 rsync 做同一件事的地方，Ferry 在 DESTINATION 留下的結果
 | 符號連結目標 | 讀到的原樣 |
 | 連結數 | 檔案的 |
 | 裝置號碼 | 裝置檔的 |
-| 結束狀態 | 分成 0、23、24 與錯誤：不比是哪個錯誤，rsync 拒絕參數時的 3，就是 Ferry 的 1 |
+| 結束狀態 | 分成 0、23、24 與錯誤：不比是哪個錯誤，rsync 拒絕參數時的 3，就是 Ferry 的 1；每次執行之前的 dry run 也比，`copy` 只在兩種方式的第一種比 |
 | 刪除的項目數 | `sync` 每次執行的，以及之前 dry run 的：rsync `--stats` 的 `Number of deleted files`，對照 Ferry 摘要的 `deleted` 那一行，以及 dry run 的 `to delete` |
 
 過程中說的其他東西，訊息、警告與進度，不比：那是各自的事。

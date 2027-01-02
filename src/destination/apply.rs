@@ -519,8 +519,13 @@ impl Acting<'_> {
 /// a root of another kind than the Source's, compares it, and, in a run,
 /// makes it match, but for a file's content, which is asked for, and a
 /// directory's attributes, set once it is finished. Returns its verdict,
-/// and what could not be set.
-pub(super) fn root(entry: &Entry, applying: &Applying) -> Result<(Verdict, Warned)> {
+/// what could not be set, and, of a file in a dry run, why a run would fail
+/// it: one where a directory with anything in it is, which fails alone, but
+/// for one made here, a symlink or special file, which stops the transfer.
+pub(super) fn root(
+    entry: &Entry,
+    applying: &Applying,
+) -> Result<(Verdict, Warned, Option<String>)> {
     let Applying {
         comparer,
         root,
@@ -548,7 +553,19 @@ pub(super) fn root(entry: &Entry, applying: &Applying) -> Result<(Verdict, Warne
             return Err(error);
         }
     }
-    Ok((verdict, warned))
+    if options.dry_run
+        && options.placed
+        && verdict == Verdict::Content
+        && entry.kind != Kind::Directory
+        && let Ok((directory, name)) = root_parent(root)
+        && holds_something(&directory, &name)
+    {
+        return match entry.kind {
+            Kind::File => Ok((Verdict::Same, warned, Some(format!("{:#}", not_empty())))),
+            _ => Err(not_empty()),
+        };
+    }
+    Ok((verdict, warned, None))
 }
 
 /// Makes DESTINATION, which a placed root goes in, where it is missing, as
@@ -718,12 +735,24 @@ pub(super) fn without_aliases(
     (extras, kept)
 }
 
-/// The extras a dry run of `sync` lists, as a run would delete them: what
-/// the rules leave out, what `-x` keeps, and what is the Source could not
-/// read under another name, left out, a chunk at a time; and those last,
-/// which are returned apart. What a run would delete is counted to
-/// `reporter`, each extra with all under it, as [`remove::count`] counts,
-/// until `stopped`. `directory` is at `path`, from the root.
+/// What a dry run of `sync` finds of a directory's extras.
+pub(super) struct AsDeleted {
+    /// Those a run would delete, and, of one that would stay, what under it
+    /// would be, by its path.
+    pub(super) listed: Extras,
+    /// Those a run would keep, as what the Source could not read under
+    /// another name.
+    pub(super) kept: Vec<Vec<u8>>,
+    /// Those a run would not delete, and why, as [`Deleted`] has them.
+    pub(super) failures: Vec<((Vec<u8>, bool), io::Error)>,
+}
+
+/// The extras of a directory in a dry run of `sync`, as a run would delete
+/// them: what the rules leave out, what `-x` keeps, and what is the Source
+/// could not read under another name, left out, a chunk at a time. What a
+/// run would delete is counted to `reporter`, each extra with all under it,
+/// as [`remove::count`] counts, until `stopped`. `directory` is at `path`,
+/// from the root.
 pub(super) fn as_deleted(
     directory: &OwnedFd,
     path: &[u8],
@@ -732,27 +761,43 @@ pub(super) fn as_deleted(
     keep: &fsys::Keep,
     reporter: &Reporter,
     stopped: &dyn Fn() -> bool,
-) -> io::Result<(Extras, Vec<Vec<u8>>)> {
+) -> io::Result<AsDeleted> {
     let same = aliases_of(directory, unreadable);
     let mut listed = Extras::new(&crate::sorted::Spill::default());
-    let mut kept = Vec::new();
+    let (mut kept, mut failures) = (Vec::new(), Vec::new());
     loop {
         let chunk = extras.next_chunk(compare::CHUNK)?;
         if chunk.is_empty() {
-            return Ok((listed, kept));
+            return Ok(AsDeleted {
+                listed,
+                kept,
+                failures,
+            });
         }
         let chunk = not_left_out(path, chunk, keep);
         let chunk = on_this_filesystem(directory, chunk, keep);
         let (chunk, aliases) = without_aliases(directory, &same, chunk);
         kept.extend(aliases);
         for (name, is_directory) in chunk {
-            let counted = if is_directory {
-                remove::count(directory.as_fd(), path, &name, keep, stopped)
-            } else {
-                remove::Counted::default()
-            };
-            reporter.add(Count::Deleted, counted.under + u64::from(!counted.stays));
-            listed.push(&name, is_directory)?;
+            let (mut under, mut result) = (0, Ok(()));
+            if is_directory {
+                let counted = remove::count(
+                    directory.as_fd(),
+                    path,
+                    &name,
+                    keep,
+                    stopped,
+                    &mut |lost, is_directory| {
+                        listed.push(&manifest::join(&name, lost), is_directory)
+                    },
+                )?;
+                (under, result) = (counted.under, counted.result);
+            }
+            reporter.add(Count::Deleted, under + u64::from(result.is_ok()));
+            match result {
+                Ok(()) => listed.push(&name, is_directory)?,
+                Err(error) => failures.push(((name, is_directory), error)),
+            }
         }
     }
 }
@@ -1164,11 +1209,38 @@ pub(super) fn clear_the_way(
                 },
             )?;
         } else {
-            fsys::remove(&directory, name, true)
-                .context("a directory that is not empty is where this belongs")?;
+            fsys::remove(&directory, name, true).context(NOT_EMPTY)?;
         }
     }
     Ok(())
+}
+
+/// Why `copy` does not make what belongs where a directory is.
+const NOT_EMPTY: &str = "a directory that is not empty is where this belongs";
+
+/// How [`clear_the_way`] fails where a directory with anything in it is in
+/// the way, and nothing is deleted, for a dry run to say the same.
+pub(super) fn not_empty() -> anyhow::Error {
+    anyhow::Error::from(io::Error::from(rustix::io::Errno::NOTEMPTY)).context(NOT_EMPTY)
+}
+
+/// Whether `name` in `directory` is a directory with anything in it. One
+/// that cannot be read is taken for empty: a run says whether it is.
+pub(super) fn holds_something(directory: impl AsFd, name: &[u8]) -> bool {
+    let Ok(held) = fsys::open_directory(directory, name) else {
+        return false;
+    };
+    let mut batches = fsys::Batches::new(4 << 10);
+    let (mut buffer, mut names) = (Vec::new(), Vec::new());
+    loop {
+        let more = batches.next(held.as_fd(), &mut buffer, &mut names);
+        if !names.is_empty() {
+            return true;
+        }
+        if !more.unwrap_or(false) {
+            return false;
+        }
+    }
 }
 
 /// Fails what is to have `name` in `directory`, which the comparison did not

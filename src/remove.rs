@@ -18,6 +18,7 @@
 //! is kept does, and the rest is deleted all the same, as rsync's is; but
 //! nothing more is once the transfer is to stop.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,6 +30,8 @@ use rustix::fs::FileType;
 use crate::errors::{self, Met};
 use crate::fsys::{self, Elsewhere, Excluded, Keep, Listed, Protected};
 use crate::profile::{self, State};
+use crate::protocol::FileKey;
+use crate::sorted::{self, Sorted, Spill};
 
 /// How many threads delete at once, the calling one included: as many as
 /// gained, each in a directory of its own, on the filesystems measured.
@@ -368,10 +371,7 @@ impl<'a> Work<'a> {
     /// out by the rules, and so kept.
     fn left_out(&self, removal: usize, under: &[u8], is_directory: bool) -> bool {
         !self.keep.filter.is_empty()
-            && self.keep.filter.excludes(
-                &crate::manifest::join(&self.given[removal], under),
-                is_directory,
-            )
+            && left_out(self.keep, &self.given[removal], under, is_directory)
     }
 
     /// Queues `task`, and starts another deleter for it if none is free and
@@ -749,90 +749,132 @@ fn is_no_directory(error: &io::Error) -> bool {
     )
 }
 
-/// What deleting a name would come to, as [`count`] counts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// What deleting a name would come to, as [`count`] finds it.
+#[derive(Debug)]
 pub struct Counted {
     /// The entries under it that would be deleted.
     pub under: u64,
-    /// It would stay: a directory `keep` keeps, or one that holds one, or
-    /// what its filter leaves out.
-    pub stays: bool,
+    /// What [`trees`] would return of it: why it would stay, if it would.
+    pub result: io::Result<()>,
 }
 
 /// What deleting `name` in `parent` with all under it, as [`trees`] does,
-/// would delete, counted without deleting or changing anything, for a dry
-/// run: what is under it, and whether it would stay. As [`trees`], it goes
-/// into no directory `keep` keeps, which stays, with each that holds it,
-/// and keeps what its filter leaves out, `parent` being at `at` from the
-/// server's root; and goes down a level at a time, not by recursion, none
-/// deeper than it would. A directory it may not read counts as itself
-/// alone, as only deleting would let its owner in. Once `stopped` says so,
-/// it counts no more.
+/// would come to, without deleting or changing anything, for a dry run. As
+/// [`trees`], it goes into no directory `keep` keeps, which stays, with each
+/// that holds it, and keeps what its filter leaves out, `parent` being at
+/// `at` from the server's root; and goes down a level at a time, not by
+/// recursion, none deeper than it would. A directory it may not read counts
+/// as itself alone, as only deleting would let its owner in. Once `stopped`
+/// says so, it counts no more.
+///
+/// Where the name would stay, `lost` is then told of what under it would
+/// not, by its path under the name, and whether it is a directory, which is
+/// told of alone, not what it holds: in the order of the names, a
+/// directory's before those after it. Fails only as `lost` does, or as a
+/// large directory's names cannot be sorted on disk.
 pub fn count(
     parent: BorrowedFd,
     at: &[u8],
     name: &[u8],
     keep: &Keep,
     stopped: &dyn Fn() -> bool,
-) -> Counted {
+    lost: &mut dyn FnMut(&[u8], bool) -> io::Result<()>,
+) -> io::Result<Counted> {
     /// A directory being counted.
     struct Level {
         directory: OwnedFd,
-        /// Its path from the server's root.
+        /// Its path under the name given.
         path: Vec<u8>,
         listing: fsys::Batches,
         /// The names of the last read that may be directories, still to
         /// go into.
         waiting: Vec<Vec<u8>>,
-        counted: Counted,
+        under: u64,
+        stays: bool,
     }
-    let stays = Counted {
-        under: 0,
-        stays: true,
-    };
-    let left_out = |path: &[u8], is_directory: bool| {
-        !keep.filter.is_empty() && keep.filter.excludes(path, is_directory)
-    };
-    // What is under the name given, by its path, is left out or not; the name
-    // itself is the caller's to say.
-    let open = |parent: BorrowedFd, name: &[u8], path: &[u8], under: bool| {
-        if kept(parent, name, keep).is_some() {
-            return Err(stays);
+    /// What a name that may be a directory is.
+    enum Found {
+        /// To be gone into.
+        Directory(OwnedFd),
+        /// Deleted as one entry.
+        One,
+        Stays,
+    }
+    let given = crate::manifest::join(at, name);
+    let removal = Removal::default();
+    // The directories that would stay, each gone into or not.
+    let mut staying: HashMap<FileKey, bool> = HashMap::new();
+    let deepest = crate::inject::remove_depth().unwrap_or(fsys::REMOVE_DEPTH);
+    let mut open = |parent: BorrowedFd, name: &[u8], path: &[u8], depth: usize| {
+        let mut stays = || {
+            let stat = fsys::stat(parent, name).ok();
+            staying.extend(stat.map(|stat| (stat.key(), false)));
+            Found::Stays
+        };
+        match kept(parent, name, keep) {
+            Some(Kept::Protected) => {
+                removal.fail(path, io::Error::other(Protected));
+                return stays();
+            }
+            Some(Kept::Elsewhere) => {
+                removal.elsewhere(path.to_vec());
+                return stays();
+            }
+            None => {}
         }
-        if under && !keep.filter.is_empty() {
+        // The name given is the caller's to say.
+        if !path.is_empty() && !keep.filter.is_empty() {
             let is_directory =
                 fsys::stat(parent, name).is_ok_and(|stat| stat.kind == FileType::Directory);
-            if left_out(path, is_directory) {
-                return Err(stays);
+            if left_out(keep, &given, path, is_directory) {
+                removal.excluded(path.to_vec());
+                return stays();
             }
         }
-        fsys::open_directory(parent, name).map_err(|_| Counted::default())
+        match fsys::open_directory(parent, name) {
+            Ok(_) if depth >= deepest => {
+                removal.fail(b"", too_deep(deepest));
+                stays()
+            }
+            Ok(directory) => Found::Directory(directory),
+            Err(_) => Found::One,
+        }
     };
     let level = |directory, path| Level {
         directory,
         path,
         listing: fsys::Batches::new(fsys::LIST_BYTES),
         waiting: Vec::new(),
-        counted: Counted::default(),
+        under: 0,
+        stays: false,
     };
-    let deepest = crate::inject::remove_depth().unwrap_or(fsys::REMOVE_DEPTH);
-    let given = crate::manifest::join(at, name);
-    let mut levels = match open(parent, name, &given, false) {
-        Ok(directory) => vec![level(directory, given)],
-        Err(counted) => return counted,
+    let top = match open(parent, name, b"", 0) {
+        Found::Directory(directory) => level(directory, Vec::new()),
+        Found::One => {
+            return Ok(Counted {
+                under: 0,
+                result: Ok(()),
+            });
+        }
+        Found::Stays => {
+            return Ok(Counted {
+                under: 0,
+                result: removal.outcome(true),
+            });
+        }
     };
+    let mut levels = vec![top];
+    let mut passed = Vec::new();
     let (mut buffer, mut listed) = (Vec::new(), Vec::new());
-    loop {
+    let (under, stays) = loop {
         let depth = levels.len();
         let current = levels.last_mut().expect("a level while counting");
         if let Some(name) = current.waiting.pop() {
             let path = crate::manifest::join(&current.path, &name);
-            match open(current.directory.as_fd(), &name, &path, true) {
-                Ok(directory) if depth < deepest => levels.push(level(directory, path)),
-                // Too deep to go into, or not a directory after all: one.
-                Ok(_) => current.counted.under += 1,
-                Err(Counted { stays: true, .. }) => current.counted.stays = true,
-                Err(_) => current.counted.under += 1,
+            match open(current.directory.as_fd(), &name, &path, depth) {
+                Found::Directory(directory) => levels.push(level(directory, path)),
+                Found::One => current.under += 1,
+                Found::Stays => current.stays = true,
             }
             continue;
         }
@@ -845,21 +887,99 @@ pub fn count(
             for entry in listed.drain(..) {
                 if entry.may_be_directory() {
                     current.waiting.push(entry.name);
-                } else if left_out(&crate::manifest::join(&current.path, &entry.name), false) {
-                    current.counted.stays = true;
+                    continue;
+                }
+                let path = crate::manifest::join(&current.path, &entry.name);
+                if left_out(keep, &given, &path, false) {
+                    removal.excluded(path);
+                    current.stays = true;
                 } else {
-                    current.counted.under += 1;
+                    current.under += 1;
                 }
             }
             continue;
         }
-        let done = levels.pop().expect("a level while counting").counted;
+        let done = levels.pop().expect("a level while counting");
+        if done.stays {
+            passed.extend(fsys::fstat(&done.directory).map(|stat| stat.key()));
+        }
         let Some(holding) = levels.last_mut() else {
-            return done;
+            break (done.under, done.stays);
         };
-        holding.counted.under += done.under + u64::from(!done.stays);
-        holding.counted.stays |= done.stays;
+        holding.under += done.under + u64::from(!done.stays);
+        holding.stays |= done.stays;
+    };
+    let result = removal.outcome(stays);
+    // One that stops the transfer has nothing listed of it.
+    if stays && !removal.halted() {
+        staying.extend(passed.into_iter().map(|key| (key, true)));
+        lost_under(parent, &given, name, keep, &staying, stopped, lost)?;
     }
+    Ok(Counted { under, result })
+}
+
+/// Tells `lost` of what [`count`] found would be deleted under `name`, which
+/// would stay, as would the directories in `staying`, each gone into or not.
+fn lost_under(
+    parent: BorrowedFd,
+    given: &[u8],
+    name: &[u8],
+    keep: &Keep,
+    staying: &HashMap<FileKey, bool>,
+    stopped: &dyn Fn() -> bool,
+    lost: &mut dyn FnMut(&[u8], bool) -> io::Result<()>,
+) -> io::Result<()> {
+    let Spill { limits, temp } = Spill::default();
+    // One that cannot be read, now, tells of nothing, as it counted.
+    let list = |parent: BorrowedFd, name: &[u8]| -> io::Result<Option<(OwnedFd, Sorted)>> {
+        let Ok(directory) = fsys::open_directory(parent, name) else {
+            return Ok(None);
+        };
+        match sorted::list(&directory, limits, &temp) {
+            Ok(names) => Ok(Some((directory, names))),
+            Err(error) if sorted::is_temp_failure(&error) => Err(error),
+            Err(_) => Ok(None),
+        }
+    };
+    let mut levels: Vec<(OwnedFd, Sorted, Vec<u8>)> = list(parent, name)?
+        .map(|(directory, names)| (directory, names, Vec::new()))
+        .into_iter()
+        .collect();
+    while let Some((directory, names, under)) = levels.last_mut() {
+        let Some(entry) = names.next().filter(|_| !stopped()) else {
+            levels.pop();
+            continue;
+        };
+        let entry = entry?;
+        let path = crate::manifest::join(under, &entry.name);
+        let stat = match entry.may_be_directory() {
+            true => fsys::stat(&*directory, &entry.name)
+                .ok()
+                .filter(|stat| stat.kind == FileType::Directory),
+            false => None,
+        };
+        if left_out(keep, given, &path, stat.is_some()) {
+            continue;
+        }
+        match stat.as_ref().and_then(|stat| staying.get(&stat.key())) {
+            None => lost(&path, stat.is_some())?,
+            Some(false) => {}
+            Some(true) => {
+                let inner = list(directory.as_fd(), &entry.name)?;
+                levels.extend(inner.map(|(directory, names)| (directory, names, path)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether what is at `under`, under the name given, which is at `given`
+/// from the server's root, is left out by the rules, and so kept.
+fn left_out(keep: &Keep, given: &[u8], under: &[u8], is_directory: bool) -> bool {
+    !keep.filter.is_empty()
+        && keep
+            .filter
+            .excludes(&crate::manifest::join(given, under), is_directory)
 }
 
 /// Whether removing a directory failed as it is not empty: `ENOTEMPTY`, or
@@ -1026,15 +1146,25 @@ mod tests {
                 ..Keep::default()
             };
             let at = opened(&temp.path().join("at"));
-            let counted = count(at.as_fd(), b"at", b"extra", &keep, &|| false);
-            assert_eq!(
-                counted,
-                Counted {
-                    under: 4,
-                    stays: true
+            let mut lost = Vec::new();
+            let counted = count(
+                at.as_fd(),
+                b"at",
+                b"extra",
+                &keep,
+                &|| false,
+                &mut |path, is_directory| {
+                    lost.push((String::from_utf8(path.to_vec()).unwrap(), is_directory));
+                    Ok(())
                 },
-                "with {deleters} deleters"
-            );
+            )
+            .unwrap();
+            assert_eq!(counted.under, 4, "with {deleters} deleters");
+            // What goes of what stays, a directory alone; and why it stays,
+            // as the deletion says.
+            let lost: Vec<_> = lost.iter().map(|(path, is)| (path.as_str(), *is)).collect();
+            assert_eq!(lost, [("a/b/y", false), ("c", true), ("top", false)]);
+            let why = counted.result.unwrap_err().to_string();
             let results = trees(
                 at.as_fd(),
                 b"at",
@@ -1046,6 +1176,7 @@ mod tests {
             );
             let error = results[0].as_ref().unwrap_err();
             assert!(fsys::is_excluded(error), "{error}");
+            assert_eq!(error.to_string(), why);
             let mut left = Vec::new();
             let mut waiting = vec![extra.clone()];
             while let Some(directory) = waiting.pop() {
@@ -1120,16 +1251,19 @@ mod tests {
         std::fs::write(temp.path().join("elsewhere/kept"), "k").unwrap();
         std::fs::create_dir(extra.join("empty")).unwrap();
         let root = opened(temp.path());
-        let counted = count(root.as_fd(), b"", b"extra", &Keep::default(), &|| false);
+        let counted = count(
+            root.as_fd(),
+            b"",
+            b"extra",
+            &Keep::default(),
+            &|| false,
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
         // Six chains of four directories, each with three files; the link;
         // the empty directory.
-        assert_eq!(
-            counted,
-            Counted {
-                under: 6 * 4 * 4 + 2,
-                stays: false
-            }
-        );
+        assert!(counted.result.is_ok(), "{counted:?}");
+        assert_eq!(counted.under, 6 * 4 * 4 + 2);
         assert!(extra.join("d00/f0").exists());
         let removed = AtomicUsize::new(0);
         let results = trees(
@@ -1148,8 +1282,16 @@ mod tests {
         assert!(temp.path().join("elsewhere/kept").exists());
         // What is no directory has nothing under it.
         std::fs::write(temp.path().join("loose"), "x").unwrap();
-        let loose = count(root.as_fd(), b"", b"loose", &Keep::default(), &|| false);
-        assert_eq!(loose, Counted::default());
+        let loose = count(
+            root.as_fd(),
+            b"",
+            b"loose",
+            &Keep::default(),
+            &|| false,
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(loose.under == 0 && loose.result.is_ok(), "{loose:?}");
     }
 
     /// With `-x`, what is on another filesystem is not gone into, and stays,
@@ -1162,14 +1304,17 @@ mod tests {
         let device = crate::fsys::fstat(&root).unwrap().dev;
         let elsewhere = Keep::default();
         elsewhere.device.set(device + 1).unwrap();
-        let counted = count(root.as_fd(), b"", b"extra", &elsewhere, &|| false);
-        assert_eq!(
-            counted,
-            Counted {
-                under: 0,
-                stays: true
-            }
-        );
+        let counted = count(
+            root.as_fd(),
+            b"",
+            b"extra",
+            &elsewhere,
+            &|| false,
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(counted.under, 0);
+        assert!(fsys::is_elsewhere(&counted.result.unwrap_err()));
     }
 
     #[test]
