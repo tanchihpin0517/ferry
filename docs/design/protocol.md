@@ -182,8 +182,12 @@ See [Connections](architecture.md#connections) for its options.
   being uploaded growing counting as word from it. What it counts is in a
   directory the session makes for itself, mode 0700, in `$TMPDIR`, `/tmp` or
   the home directory, the first that lets it: nothing another user puts at
-  its name is written through. Where none does, there is no watchdog until
-  the monitor is there.
+  its name is written through. That `mkdir` says it made the directory is
+  not enough, as some say so of one another user made at that moment: it is
+  used only where one look with `ls` finds a directory, not a link, that is
+  this user's and that no one else may write to, and the files in it are
+  made exclusively. What is not known to be the session's own is left as it
+  is. Where none will do, there is no watchdog until the monitor is there.
 - **Uploading.** Where the host cannot download the release, or check its
   SHA-256, the client sends the upload's script, then the binary as it is,
   or, for a development build, a tar of its source, which the host's `cat`

@@ -111,7 +111,7 @@
   - `install`：安裝的結果。
   - `alive`：成為 monitor 之前，每 5 秒一行，不算進任何一段。
   - `monitor`：monitor 說出 `build=`、`socket=`、`port=`、`secret=`，以 `done` 結束。client 在這裡比對 build，不同就拒絕。
-- **client → host：一行一個指令。** script 讀一行執行一行：安裝的 script，最後是 `ferry_become <ferry> monitor --tag <tag>`。傳輸只有這一個 host，而且它已有這個 build，或 `--remote-ferry` 指定了那裡的程式時，script 在探測之後自己做這最後一步，省一個往返：這兩步之間 client 不問什麼、也不等什麼，所以一定在 monitor 的 30 秒內跟上它；有兩個 host 時，一個可能要等另一個安裝。沒有別的要送時，client 每 5 秒送一個 `:`；host 的 watchdog 30 秒沒聽到 client，就結束這個 session，上傳中的檔案變大也算聽到 client。它計數用的檔案放在 session 自己建立的目錄裡，權限 0700，在 `$TMPDIR`、`/tmp`、家目錄中第一個建得起來的地方：別的使用者先在那個名稱放了什麼，都不會寫進去。都建不起來時，monitor 出現之前就沒有 watchdog。
+- **client → host：一行一個指令。** script 讀一行執行一行：安裝的 script，最後是 `ferry_become <ferry> monitor --tag <tag>`。傳輸只有這一個 host，而且它已有這個 build，或 `--remote-ferry` 指定了那裡的程式時，script 在探測之後自己做這最後一步，省一個往返：這兩步之間 client 不問什麼、也不等什麼，所以一定在 monitor 的 30 秒內跟上它；有兩個 host 時，一個可能要等另一個安裝。沒有別的要送時，client 每 5 秒送一個 `:`；host 的 watchdog 30 秒沒聽到 client，就結束這個 session，上傳中的檔案變大也算聽到 client。它計數用的檔案放在 session 自己建立的目錄裡，權限 0700，在 `$TMPDIR`、`/tmp`、家目錄中第一個建得起來的地方：別的使用者先在那個名稱放了什麼，都不會寫進去。`mkdir` 說建好了還不夠，因為有些 `mkdir` 對別的使用者同時建立的目錄也這麼說：要用 `ls` 看一次，確定它是目錄、不是連結，屬於這個使用者，而且別人不能寫入，才會使用；裡面的檔案也以獨佔方式建立。不能確定是 session 自己的，就原樣留著。沒有地方可用時，monitor 出現之前就沒有 watchdog。
 - **上傳。** host 下載不了 release，或驗不了 SHA-256 時，client 送出上傳的 script，接著原樣送出 binary，開發版則是原始碼的 tar，由 host 的 `cat` 讀到結尾。驗過才裝：binary 照 SHA-256，host 沒有工具時照大小；開發版建好之後，要能執行，並說出自己是那個 build。上傳是這個 session 讀的最後一樣東西：script 讀完，就成為 monitor。
 - **標準錯誤**直接接到 client 的終端機，monitor 的、以及它轉來的 server 的也是。
 - **結束。** 成為 monitor 之後不再傳東西，client 一直握著；client 放手，monitor 讀到輸入的結尾，就當 client 走了。它在連結關掉之後才結束。

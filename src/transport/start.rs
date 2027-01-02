@@ -224,7 +224,8 @@ ferry_clear() {{
     fi
 }}
 ferry_watch() {{
-    if [ -n "$ferry_activity" ]; then printf %s "$1" > "$ferry_activity.watch"; fi
+    ferry_unwatch
+    if [ -n "$ferry_activity" ]; then (set -C; printf %s "$1" > "$ferry_activity.watch"); fi
 }}
 ferry_unwatch() {{
     if [ -n "$ferry_activity" ]; then rm -f "$ferry_activity.watch"; fi
@@ -260,9 +261,17 @@ ferry_become() {{
 /// That file, and what names the watched one, are in a directory the session
 /// makes for itself, which no one else may look into: on a `/tmp` anyone may
 /// write to, a file of a name that can be foreseen may be a link put there
-/// first, which would be written through, where `mkdir` makes one or fails.
-/// It fails in one place, and the next is tried, the home directory last;
-/// with none, there is no watchdog. Every host has `mkdir`, and not every one
+/// first, which would be written through. That `mkdir` says it made the
+/// directory is not enough: uutils' up to 0.8, as on Ubuntu 26.04, says so
+/// too of one that another user, or a link to one that exists, made at that
+/// moment. So `ferry_private` looks at what is there: a directory and no
+/// link, this user's, which no one else may write to. It looks once, as a
+/// second look could be at something else put there since; what it found so,
+/// no other user can replace in a `/tmp`, which is sticky. The files in it
+/// are made exclusively too, never written through a link. What is not
+/// known to be the session's own is left as it is. Where one place will not
+/// do, the next is tried, the home directory last; with none, there is no
+/// watchdog. Every host has `mkdir`, `ls` and `id`, and not every one
 /// `mktemp`.
 /// Both end as the session's shell does, or as [`framing`]'s `ferry_become`
 /// or `ferry_quiet` says. Neither leaves anything holding the session's
@@ -270,11 +279,18 @@ ferry_become() {{
 /// keep the session open.
 pub fn heartbeat(beat: u64, silence: u64) -> String {
     format!(
-        r#"for ferry_own in "${{TMPDIR:-/tmp}}" /tmp "$HOME"; do
+        r#"ferry_private() {{
+    ls -ldn "$1" | {{
+        read -r mode links owner rest
+        case $mode in d????-??-*) [ "$owner" = "$(id -u)" ];; *) false;; esac
+    }}
+}}
+for ferry_own in "${{TMPDIR:-/tmp}}" /tmp "$HOME"; do
     ferry_own="$ferry_own/ferry-session.$tag.$$"
     if (
         umask 077
-        mkdir "$ferry_own" || exit 1
+        set -C
+        mkdir "$ferry_own" && ferry_private "$ferry_own" || exit 1
         printf '' > "$ferry_own/activity" || {{ rmdir "$ferry_own"; exit 1; }}
     ) 2>/dev/null; then
         ferry_activity="$ferry_own/activity"
@@ -731,6 +747,141 @@ mod tests {
                 },
             );
         }
+    }
+
+    /// Some `mkdir`s, as uutils' up to 0.8, as on Ubuntu 26.04, say they made
+    /// a directory that another user makes at the same moment. What is put at
+    /// a session's name so has nothing written through it, or into it, nor is
+    /// it changed or removed, and the session goes on elsewhere.
+    #[test]
+    fn a_session_takes_no_directory_for_its_own_on_mkdirs_word() {
+        // What `ls` says of one another user owns, which takes root to make.
+        let others = "ls() { case \"$*\" in \
+                      *\"$TMPDIR\"*) command ls \"$@\" | sed \"s/ $(id -u) / 4000000000 /\";; \
+                      *) command ls \"$@\";; esac; }\n";
+        for (way, fake) in [
+            // As another's may be, its owner apart.
+            ("command mkdir -m 777 \"$1\"; fill \"$1\"", ""),
+            ("command mkdir -m 720 \"$1\"", ""),
+            ("command mkdir -m 702 \"$1\"", ""),
+            // Another's, in all else as the session's own would be.
+            ("command mkdir \"$1\"", others),
+            ("command mkdir \"$1\"; fill \"$1\"", others),
+            // Even were it taken for the session's own.
+            ("command mkdir \"$1\"; fill \"$1\"", ""),
+            // A link to a directory of this user's own.
+            (
+                "command mkdir \"$VICTIM/own\"; ln -s \"$VICTIM/own\" \"$1\"",
+                "",
+            ),
+            // No directory at all.
+            ("ln -s \"$VICTIM/file\" \"$1\"", ""),
+            ("printf mine > \"$1\"", ""),
+            (":", ""),
+        ] {
+            let before = format!(
+                "fill() {{ for name in activity activity.watch; do \
+                 ln -s \"$VICTIM/file\" \"$1/$name\"; done; }}\n\
+                 mkdir() {{ case \"$1\" in \
+                 \"$TMPDIR\"/*) {way}; command ls -lnR \"$TMPDIR\" | grep -v ^total > \"$VICTIM/../before\"; return 0;; \
+                 /tmp/ferry-session.*) return 1;; \
+                 *) command mkdir \"$1\";; esac; }}\n{fake}"
+            );
+            by_each_shell(
+                &before,
+                "ferry_watch /etc/passwd\n\
+                 command ls -lnR \"$TMPDIR\" | grep -v ^total > \"$VICTIM/../after\"\n\
+                 say x \"$ferry_activity\"\nsay x \"$ferry_watchdog\"\n",
+                |shell, path, lines, said| {
+                    let what = format!("{shell}: {way}: {fake}");
+                    let read = |name: &str| std::fs::read_to_string(path.join(name)).unwrap();
+                    assert_eq!(read("victim/file"), "precious", "{what}");
+                    assert_eq!(said, "", "{what}");
+                    let own = path.join("victim/own");
+                    if own.exists() {
+                        assert_eq!(names(&own), [""; 0], "{what}");
+                    }
+                    assert_eq!(read("after"), read("before"), "{what}");
+                    let put = names(&path.join("tmp")).len();
+                    assert_eq!(put, usize::from(way != ":"), "{what}");
+                    let inside = format!("{}/", path.join("home").display());
+                    assert!(lines[0].starts_with(&inside), "{what}: {}", lines[0]);
+                    assert_eq!(names(&path.join("home")), [""; 0], "{what}");
+                    assert!(!lines[1].is_empty(), "{what}");
+                },
+            );
+        }
+    }
+
+    /// A directory that is really another user's is not taken for the
+    /// session's own, though no one else may write to it; nor is one of this
+    /// user's own others may write to, or a link to one.
+    #[test]
+    fn a_session_tells_its_own_directory_from_another_users() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let make = |name: &str, mode: u32| {
+            let path = temp.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let own = make("own", 0o700);
+        // Root can make one; anyone else has the root directory for one.
+        let mut other = make("other", 0o700);
+        if chown(&other, Some(65534), None).is_err() {
+            other = "/".into();
+        }
+        let found = std::fs::metadata(&other).unwrap();
+        assert_ne!(found.uid(), std::fs::metadata(&own).unwrap().uid());
+        assert_eq!(found.mode() & 0o022, 0);
+        let link = temp.path().join("link");
+        symlink(&own, &link).unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut wanted = vec![(own, true), (other, false), (link, false), (file, false)];
+        for (mode, private) in [
+            (0o755, true),
+            (0o720, false),
+            (0o702, false),
+            (0o777, false),
+            (0o1777, false),
+        ] {
+            wanted.push((make(&format!("{mode:o}"), mode), private));
+        }
+        for (path, private) in wanted {
+            by_each_shell(
+                "",
+                &format!(
+                    "if ferry_private '{}'; then say x yes; else say x no; fi\n",
+                    path.display()
+                ),
+                |shell, _, lines, said| {
+                    let what = format!("{shell}: {}", path.display());
+                    assert_eq!(said, "", "{what}");
+                    assert_eq!(lines, [if private { "yes" } else { "no" }], "{what}");
+                },
+            );
+        }
+    }
+
+    /// What names the watched file is made anew each time, never written
+    /// through what is at its name.
+    #[test]
+    fn what_names_the_watched_file_is_written_through_no_link() {
+        by_each_shell(
+            "",
+            "ln -s \"$VICTIM/file\" \"$ferry_activity.watch\"\n\
+             ferry_watch /etc/passwd\nsay x \"$(cat \"$ferry_activity.watch\")\"\n\
+             ferry_watch /etc/group\nsay x \"$(cat \"$ferry_activity.watch\")\"\n",
+            |shell, path, lines, said| {
+                assert_eq!(said, "", "{shell}");
+                assert_eq!(lines, ["/etc/passwd", "/etc/group"], "{shell}");
+                let file = std::fs::read_to_string(path.join("victim/file")).unwrap();
+                assert_eq!(file, "precious", "{shell}");
+            },
+        );
     }
 
     /// Where no directory can be made, a session goes on without what ends

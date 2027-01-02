@@ -77,7 +77,7 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
   `/tmp/ferry-session.PID` and the same with `.watch`, and wrote through a
   link already there: another user of the host could have had a file of
   yours overwritten. They are now in a directory only you may open, which
-  the session makes, and removes as it ends.
+  the session makes, makes sure is yours, and removes as it ends.
 - **`sync` no longer deletes what it cannot tell is to be kept.** Where
   looking at a directory of DESTINATION failed, as a network filesystem may
   for a moment, one that a rule such as `--exclude=private/` keeps was
