@@ -564,7 +564,11 @@ the [figure in Scan](#1-scan).
   as a run's deletion, and given to the decider as the same error, which so
   says the same of it, warns, fails or stops, as in a run; only then is the
   directory gone through once more, in order, for what in it would go, which
-  is listed instead. An entry in whose way it is fails as one that could not
+  is listed instead. That is sorted, and held, past the bound on disk, which
+  a run, deleting in no order, has no need of: a dry run that cannot so keep
+  it stops, as whatever cannot be kept on disk does. A mount point to be
+  deleted, without `-x`, is not looked for: the run finds it busy, and
+  rsync's dry run does not say so either. An entry in whose way it is fails as one that could not
   be compared does, and so does, for `copy`, one in whose way a directory
   with anything in it is.
   A batch's files are asked for as the decider takes it, where the
