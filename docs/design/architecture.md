@@ -977,7 +977,8 @@ and each host, the top of what Ferry runs there. The peers know none of it.
   up after 10 seconds without connecting, or 30 below 1 KiB/s; and with
   either tool, after 20 seconds in which nothing came, two thirds of the
   silence, as the session hears nothing else of the client meanwhile and
-  would end first. A wait on a person is not timed; see below.
+  would end first. A download also ends, leaving nothing, with its session,
+  or once the client is gone. A wait on a person is not timed; see below.
 - **A host's Liveness.** On the client, whether a host is there is said by
   one source at a time: while it logs in, `ssh`'s own limits; then the
   first session's lines, an `alive` among them every 5 seconds; then the

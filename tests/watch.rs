@@ -424,6 +424,18 @@ fn fake_ssh(directory: &Path) -> PathBuf {
 /// Watches SOURCE into a host, through the fake `ssh`, each round that
 /// changed something summed up as it ends.
 fn watch_to_host(temp: &Path, seconds: &str, source: &Path, destination: &Path) -> Child {
+    let program = Path::new(env!("CARGO_BIN_EXE_ferry"));
+    watch_to_host_by(program, temp, seconds, source, destination)
+}
+
+/// As [`watch_to_host`], the host's Ferry being `program`.
+fn watch_to_host_by(
+    program: &Path,
+    temp: &Path,
+    seconds: &str,
+    source: &Path,
+    destination: &Path,
+) -> Child {
     fs::create_dir_all(temp.join("home")).unwrap();
     let ssh = fake_ssh(temp);
     watch(
@@ -432,7 +444,7 @@ fn watch_to_host(temp: &Path, seconds: &str, source: &Path, destination: &Path) 
             "--watch".as_ref(),
             seconds.as_ref(),
             "--remote-ferry".as_ref(),
-            env!("CARGO_BIN_EXE_ferry").as_ref(),
+            program.as_ref(),
             "--remote-join".as_ref(),
             "--progress".as_ref(),
             contents(source).as_os_str(),
@@ -467,6 +479,29 @@ fn a_watch_to_a_host_carries_each_change_over() {
     // three pings, whatever the rounds.
     let beats = fs::read_to_string(temp.path().join("beats")).unwrap();
     assert_eq!(beats.matches("client pinged").count(), 3, "{beats}");
+}
+
+/// A watch whose Ferry on the host is gone, as one another install removed,
+/// ends with its next round, and says why: with `--remote-join`, each
+/// channel of that round runs it.
+#[test]
+fn a_watch_whose_ferry_on_the_host_is_gone_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let destination = temp.path().join("destination");
+    let log = temp.path().join("log");
+    let program = temp.path().join("ferry");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferry"), &program).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "a").unwrap();
+    let mut child = watch_to_host_by(&program, temp.path(), "0", &source, &destination);
+    until("the first round", &log, || destination.join("a").exists());
+    fs::remove_file(&program).unwrap();
+    fs::write(source.join("b"), "b").unwrap();
+    ended(&mut child, &log, 1);
+    let said = ferry_said(&log);
+    let last = said.lines().last().unwrap_or_default();
+    assert!(last.contains("the Ferry it runs there is gone"), "{said}");
 }
 
 /// A host's monitor marks the build it runs used for as long as it runs, so

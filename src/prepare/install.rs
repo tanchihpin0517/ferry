@@ -311,9 +311,10 @@ ferry_become "$dir/bin/$build/ferry" monitor --tag "$tag"
 /// `wget` by itself goes on longer, GNU's trying twenty times, as where a
 /// firewall drops what goes out; and the session, which takes a download
 /// that grows for word from the client, would be given up on first, with
-/// nothing left to upload to. A session told to end meanwhile, as by its
-/// watchdog once the client is gone, ends the download, and leaves nothing of
-/// it either.
+/// nothing left to upload to. Nor does a session that ends meanwhile leave
+/// anything of the download, or let it go on: one told to end, as by its
+/// watchdog; or one whose client is gone, as on a Ctrl-C, whose heartbeat
+/// then ended, as no one reads what it says.
 fn download_script(host_dir: &str, build: &str, url: &str, sha256: &str, quiet: u64) -> String {
     format!(
         r#"dir={dir}
@@ -345,6 +346,10 @@ if mkdir -p "$dir/bin/$build"; then
         while [ $quiet -lt {quiet} ]; do
             sleep 1
             kill -0 "$fetching" || exit 0
+            if [ -n "$ferry_alive" ] && ! kill -0 "$ferry_alive"; then
+                kill "$fetching"
+                exit 0
+            fi
             have=$(wc -c < "$tmp")
             if [ "$have" = "$had" ]; then quiet=$((quiet + 1)); else quiet=0; fi
             had=$have
@@ -885,7 +890,7 @@ mod tests {
         fs::write(
             bin.join("wget"),
             "#!/bin/sh\nwhile [ \"$1\" != -O ]; do shift; done\n\
-             printf some > \"$2\"\nexec sleep 60\n",
+             echo $$ > \"$FETCHING\"\nprintf some > \"$2\"\nexec sleep 60\n",
         )
         .unwrap();
         fs::set_permissions(bin.join("wget"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -907,6 +912,7 @@ mod tests {
             .arg(session)
             .env("PATH", &bin)
             .env("TMPDIR", temp.join("tmp"))
+            .env("FETCHING", temp.join("fetching"))
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -945,37 +951,48 @@ mod tests {
         assert_eq!(names(&temp.path().join("tmp")), [""; 0]);
     }
 
-    /// A session that ends as it downloads, by its watchdog once the client
-    /// is gone, or told to on its own, leaves neither the download running
-    /// nor a file of it, or of its own.
+    /// A session that ends as it downloads, by its watchdog once nothing
+    /// comes from the client, told to on its own, or as the client is gone,
+    /// leaves neither the download running nor a file of it, or of its own.
     #[test]
     fn a_session_that_ends_as_it_downloads_leaves_nothing() {
-        for told in [false, true] {
+        use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+        for way in ["silent", "told", "gone"] {
             let temp = tempfile::tempdir().unwrap();
             let host_dir = temp.path().join("hosts/abc");
             let started = std::time::Instant::now();
-            let silence = if told { 60 } else { 3 };
+            let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+                while !done() {
+                    let waited = started.elapsed();
+                    assert!(waited < std::time::Duration::from_secs(20), "{way}: {what}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+            let silence = if way == "silent" { 3 } else { 60 };
             let mut child = download_that_hangs(temp.path(), &host_dir, 60, silence);
-            let input = child.stdin.take();
+            let mut ends = Some((child.stdin.take(), child.stdout.take()));
             let builds = host_dir.join("bin/0.1.0");
             let partial = builds.join(format!("ferry.new.{}", child.id()));
-            while !partial.exists() {
-                assert!(started.elapsed() < std::time::Duration::from_secs(20));
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            until("the download starts", &mut || partial.exists());
+            let fetching = fs::read_to_string(temp.path().join("fetching")).unwrap();
+            let fetching = Pid::from_raw(fetching.trim().parse().unwrap()).unwrap();
+            match way {
+                "told" => kill_process(Pid::from_child(&child), Signal::TERM).unwrap(),
+                "gone" => ends = None,
+                _ => {}
             }
-            if told {
-                let id = rustix::process::Pid::from_child(&child);
-                rustix::process::kill_process(id, rustix::process::Signal::TERM).unwrap();
-            }
-            // Its output ends once all that held it ended, `wget` too.
-            let output = child.wait_with_output().unwrap();
-            drop(input);
-            assert!(!output.status.success(), "told: {told}");
-            let said = start::read_part(&mut output.stdout.as_slice(), TAG, &mut Vec::new());
-            assert!(!matches!(said, Ok(Some(_))), "told: {told}");
-            assert!(started.elapsed() < std::time::Duration::from_secs(20));
-            assert_eq!(names(&builds), [""; 0], "told: {told}");
-            assert_eq!(names(&temp.path().join("tmp")), [""; 0], "told: {told}");
+            until("the session ends", &mut || {
+                child.try_wait().unwrap().is_some()
+            });
+            until("the download ends", &mut || {
+                test_kill_process(fetching).is_err()
+            });
+            assert_eq!(names(&builds), [""; 0], "{way}");
+            // Its watchdog sees to it, where the session could not.
+            until("its directory goes", &mut || {
+                names(&temp.path().join("tmp")).is_empty()
+            });
+            drop(ends);
         }
     }
 
