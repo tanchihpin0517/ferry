@@ -313,24 +313,30 @@ ferry_become "$dir/bin/$build/ferry" monitor --tag "$tag"
 /// that grows for word from the client, would be given up on first, with
 /// nothing left to upload to. Nor does a session that ends meanwhile leave
 /// anything of the download, or let it go on: one told to end, as by its
-/// watchdog; or one whose client is gone, as on a Ctrl-C, whose heartbeat
-/// then ended, as no one reads what it says.
+/// watchdog, at any time until nothing of the download is left to remove, as
+/// the watchdog tells every process of the session, and `wget` may end of it,
+/// and the script go on, before the shell is told; or one whose client is
+/// gone, as on a Ctrl-C, whose heartbeat then ended, as no one reads what it
+/// says.
 fn download_script(host_dir: &str, build: &str, url: &str, sha256: &str, quiet: u64) -> String {
     format!(
         r#"dir={dir}
 build={build}
 tmp="$dir/bin/$build/ferry.new.$$"
 why=
+fetching=
 guarding=
 ferry_dropped() {{
-    kill "$fetching" $guarding 2>/dev/null
-    wait "$fetching" $guarding 2>/dev/null
+    trap '' HUP INT TERM PIPE
+    if [ -n "$fetching" ]; then ferry_stop "$fetching"; fi
+    if [ -n "$guarding" ]; then ferry_stop "$guarding"; fi
     rm -f "$tmp" "$tmp.said" "$tmp.quiet"
     ferry_end
     exit 1
 }}
 if mkdir -p "$dir/bin/$build"; then
     ferry_watch "$tmp"
+    trap 'fetching=$!; ferry_dropped' HUP INT TERM PIPE
     if command -v curl >/dev/null 2>&1; then
         curl --fail --silent --show-error --location --proto-redir =https \
             --connect-timeout 10 --speed-limit 1024 --speed-time 30 \
@@ -360,9 +366,9 @@ if mkdir -p "$dir/bin/$build"; then
     guarding=$!
     wait "$fetching" 2>/dev/null
     fetched=$?
-    kill "$guarding" 2>/dev/null
-    wait "$guarding" 2>/dev/null
-    trap - HUP INT TERM PIPE
+    fetching=
+    ferry_stop "$guarding"
+    guarding=
     ferry_unwatch
     if [ $fetched -ne 0 ] && [ -e "$tmp.quiet" ]; then
         why="could not download Ferry: nothing came for {quiet} s"
@@ -391,11 +397,13 @@ rm -f "$tmp.said" "$tmp.quiet"
 if [ -z "$why" ] && mv -f "$tmp" "$dir/bin/$build/ferry"; then
     {{
 {keep_recent}    }} >/dev/null 2>&1
-    say {LINE} installed
+    why=installed
 else
     rm -f "$tmp"
-    say {LINE} "failed=${{why:-could not put Ferry in place}}"
+    why="failed=${{why:-could not put Ferry in place}}"
 fi
+trap - HUP INT TERM PIPE
+say {LINE} "$why"
 finish
 "#,
         dir = quote(host_dir),
@@ -865,7 +873,7 @@ mod tests {
     /// connections out go unanswered, and gives that up once nothing came
     /// for `quiet` seconds. Its input stays open, as where the client is
     /// there; and it is in a process group of its own, which its watchdog
-    /// ends.
+    /// ends. A program a test put in `bin` of `temp` is run as it is.
     fn download_that_hangs(
         temp: &Path,
         host_dir: &Path,
@@ -884,16 +892,21 @@ mod tests {
                 .map(|directory| directory.join(tool))
                 .find(|path| path.exists())
                 .unwrap();
-            std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+            if !bin.join(tool).exists() {
+                std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+            }
         }
         // It holds the session's output as long as it runs.
-        fs::write(
-            bin.join("wget"),
-            "#!/bin/sh\nwhile [ \"$1\" != -O ]; do shift; done\n\
-             echo $$ > \"$FETCHING\"\nprintf some > \"$2\"\nexec sleep 60\n",
-        )
-        .unwrap();
-        fs::set_permissions(bin.join("wget"), fs::Permissions::from_mode(0o755)).unwrap();
+        let wget = bin.join("wget");
+        if !wget.exists() {
+            fs::write(
+                &wget,
+                "#!/bin/sh\nwhile [ \"$1\" != -O ]; do shift; done\n\
+                 echo $$ > \"$FETCHING\"\nprintf some > \"$2\"\nexec sleep 60\n",
+            )
+            .unwrap();
+            fs::set_permissions(&wget, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let script = download_script(
             host_dir.to_str().unwrap(),
             "0.1.0",
@@ -926,6 +939,47 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect()
+    }
+
+    /// Told to end at any time of a download, as by its watchdog, which tells
+    /// every process of the session, a session leaves nothing: here as its
+    /// shell reads why `wget`, which ended first, did.
+    #[test]
+    fn a_session_told_to_end_once_its_download_failed_leaves_nothing() {
+        let path = std::env::var_os("PATH").unwrap();
+        for shell in ["sh", "bash", "dash", "zsh"] {
+            let Some(shell) = std::env::split_paths(&path)
+                .map(|directory| directory.join(shell))
+                .find(|path| path.exists())
+            else {
+                continue;
+            };
+            let temp = tempfile::tempdir().unwrap();
+            let host_dir = temp.path().join("hosts/abc");
+            let bin = temp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            std::os::unix::fs::symlink(&shell, bin.join("sh")).unwrap();
+            for (name, body) in [
+                (
+                    "wget",
+                    "while [ \"$1\" != -O ]; do shift; done; \
+                     echo some > \"$2\"; echo why >&2; exit 4",
+                ),
+                ("head", "kill -TERM 0"),
+            ] {
+                let program = bin.join(name);
+                fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut child = download_that_hangs(temp.path(), &host_dir, 60, 60);
+            let input = child.stdin.take();
+            let output = child.wait_with_output().unwrap();
+            drop(input);
+            let shell = shell.display();
+            assert_eq!(names(&host_dir.join("bin/0.1.0")), [""; 0], "{shell}");
+            assert_eq!(names(&temp.path().join("tmp")), [""; 0], "{shell}");
+            assert_eq!(output.status.code(), Some(1), "{shell}");
+        }
     }
 
     /// A host with `wget` alone, whose connections out go unanswered, gives
