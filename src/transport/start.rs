@@ -214,6 +214,12 @@ finish() {{
 ferry_activity=
 ferry_alive=
 ferry_watchdog=
+ferry_clear() {{
+    if [ -n "$ferry_activity" ]; then
+        rm -f "$ferry_activity" "$ferry_activity.watch"
+        rmdir "${{ferry_activity%/*}}" 2>/dev/null || :
+    fi
+}}
 ferry_watch() {{
     if [ -n "$ferry_activity" ]; then printf %s "$1" > "$ferry_activity.watch"; fi
 }}
@@ -222,7 +228,7 @@ ferry_unwatch() {{
 }}
 ferry_quiet() {{
     if [ -n "$ferry_watchdog" ]; then kill "$ferry_watchdog" 2>/dev/null || :; fi
-    if [ -n "$ferry_activity" ]; then rm -f "$ferry_activity" "$ferry_activity.watch"; fi
+    ferry_clear
     ferry_activity=
 }}
 ferry_end() {{
@@ -244,14 +250,30 @@ ferry_become() {{
 /// from the client for `silence` seconds: no command line, which the
 /// client sends every beat, `:` when it has nothing else, nor a watched file
 /// growing. The command loop marks each line it reads in the activity file.
+/// That file, and what names the watched one, are in a directory the session
+/// makes for itself, which no one else may look into: on a `/tmp` anyone may
+/// write to, a file of a name that can be foreseen may be a link put there
+/// first, which would be written through, where `mkdir` makes one or fails.
+/// It fails in one place, and the next is tried, the home directory last;
+/// with none, there is no watchdog. Every host has `mkdir`, and not every one
+/// `mktemp`.
 /// Both end as the session's shell does, or as [`framing`]'s `ferry_become`
 /// or `ferry_quiet` says. Neither leaves anything holding the session's
 /// output once ended, not even the `sleep` it was in, for which `sshd` would
 /// keep the session open.
 pub fn heartbeat(beat: u64, silence: u64) -> String {
     format!(
-        r#"ferry_activity="${{TMPDIR:-/tmp}}/ferry-session.$$"
-(umask 077; : > "$ferry_activity")
+        r#"for ferry_own in "${{TMPDIR:-/tmp}}" /tmp "$HOME"; do
+    ferry_own="$ferry_own/ferry-session.$tag.$$"
+    if (
+        umask 077
+        mkdir "$ferry_own" || exit 1
+        printf '' > "$ferry_own/activity" || {{ rmdir "$ferry_own"; exit 1; }}
+    ) 2>/dev/null; then
+        ferry_activity="$ferry_own/activity"
+        break
+    fi
+done
 ferry_shell=$$
 (
     while sleep {beat} >/dev/null 2>&1; do
@@ -260,12 +282,12 @@ ferry_shell=$$
     done
 ) &
 ferry_alive=$!
-(
+if [ -n "$ferry_activity" ]; then (
     last=
     quiet=0
     while sleep {beat}; do
         if [ ! -e "$ferry_activity" ] || ! kill -0 "$ferry_shell" 2>/dev/null; then
-            rm -f "$ferry_activity" "$ferry_activity.watch"
+            ferry_clear
             exit 0
         fi
         now=$(wc -c < "$ferry_activity" 2>/dev/null)
@@ -273,13 +295,14 @@ ferry_alive=$!
         if [ -n "$watched" ]; then now="$now $(wc -c < "$watched" 2>/dev/null)"; fi
         if [ "$now" = "$last" ]; then quiet=$((quiet + {beat})); else last=$now; quiet=0; fi
         if [ "$quiet" -ge {silence} ]; then
-            rm -f "$ferry_activity" "$ferry_activity.watch"
+            ferry_clear
             kill -TERM -"$ferry_shell" 2>/dev/null || kill -TERM "$ferry_shell" "$ferry_alive" 2>/dev/null
             exit 0
         fi
     done
 ) >/dev/null 2>&1 &
 ferry_watchdog=$!
+fi
 "#
     )
 }
@@ -556,23 +579,168 @@ mod tests {
     /// A first session's command loop, with its heartbeat, run here by `sh`,
     /// beating every second, and silent after `silence` seconds.
     fn session(silence: u64) -> crate::transport::child::Child {
+        session_by("sh", "", silence, |_| {}).expect("there is an sh")
+    }
+
+    /// As [`session`], by `shell`, which runs `before` first, as `set` has
+    /// its environment; `None` where there is no such shell here.
+    fn session_by(
+        shell: &str,
+        before: &str,
+        silence: u64,
+        set: impl FnOnce(&mut std::process::Command),
+    ) -> Option<crate::transport::child::Child> {
         use std::process::{Command, Stdio};
         let script = format!(
-            "{}{}finish\nwhile IFS= read -r line; do \
+            "{}{before}{}finish\nwhile IFS= read -r line; do \
              if [ -n \"$ferry_activity\" ]; then printf . >> \"$ferry_activity\"; fi; \
              eval \"$line\"; done\nferry_end\n",
             framing("t"),
             heartbeat(1, silence)
         );
-        crate::transport::child::Child::spawn(
-            Command::new("sh")
-                .arg("-c")
-                .arg(script)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped()),
-            None,
-        )
-        .unwrap()
+        let mut command = Command::new(shell);
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        set(&mut command);
+        crate::transport::child::Child::spawn(&mut command, None).ok()
+    }
+
+    /// The shells a first session may run in, each tried where it is here.
+    const SHELLS: [&str; 4] = ["sh", "bash", "dash", "zsh"];
+
+    /// Runs `commands` in a session by each shell here, which runs `before`
+    /// first, its `TMPDIR` and `HOME` two directories of its own, `tmp` and
+    /// `home` in the one `check` is given, with what it said of kind `x`,
+    /// and on standard error, once it ended, its input having.
+    fn by_each_shell(
+        before: &str,
+        commands: &str,
+        check: impl Fn(&str, &std::path::Path, &[String], &str),
+    ) {
+        for shell in SHELLS {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().to_owned();
+            for directory in ["tmp", "home", "victim"] {
+                std::fs::create_dir(path.join(directory)).unwrap();
+            }
+            std::fs::write(path.join("victim/file"), "precious").unwrap();
+            let said = path.join("said");
+            let Some(mut session) = session_by(shell, before, 30, |command| {
+                command
+                    .env("TMPDIR", path.join("tmp"))
+                    .env("HOME", path.join("home"))
+                    .env("VICTIM", path.join("victim"))
+                    .stderr(std::fs::File::create(&said).unwrap());
+            }) else {
+                continue;
+            };
+            let mut input = session.stdin.take().unwrap();
+            input.write_all(commands.as_bytes()).unwrap();
+            drop(input);
+            let mut output = io::BufReader::new(session.stdout.take().unwrap());
+            let mut lines = Vec::new();
+            while let Some(line) = next_line(&mut output, "t", &mut Vec::new()).unwrap() {
+                if line.kind == "x" {
+                    lines.push(String::from_utf8(line.content).unwrap());
+                }
+            }
+            assert!(session.wait().success(), "{shell}");
+            let said = std::fs::read_to_string(&said).unwrap();
+            check(shell, &path, &lines, &said);
+            // Whoever's the place, nothing of the session's is left there.
+            let left = format!("/tmp/ferry-session.t.{}", session.id());
+            assert!(!std::path::Path::new(&left).exists(), "{shell}: {left}");
+        }
+    }
+
+    /// The names in `directory`.
+    fn names(directory: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What a session counts the client's words in is in a directory of its
+    /// own, no one else's to look into, gone once it ends.
+    #[test]
+    fn a_session_keeps_its_files_in_a_private_directory() {
+        by_each_shell(
+            "",
+            "ferry_watch /etc/passwd\n\
+             say x \"$(ls -ld \"${ferry_activity%/*}\" | cut -c 1-10)\"\n\
+             say x \"$(ls \"${ferry_activity%/*}\" | tr '\\n' ' ')\"\n\
+             say x \"$ferry_activity\"\n",
+            |shell, path, lines, said| {
+                assert_eq!(said, "", "{shell}");
+                assert_eq!(lines[0], "drwx------", "{shell}");
+                assert_eq!(lines[1], "activity activity.watch ", "{shell}");
+                let inside = format!("{}/ferry-session.t.", path.join("tmp").display());
+                assert!(lines[2].starts_with(&inside), "{shell}: {}", lines[2]);
+                assert_eq!(names(&path.join("tmp")), [""; 0], "{shell}");
+            },
+        );
+    }
+
+    /// Whoever foresees a session's names, and puts a link, a file or a
+    /// directory there first, in a `/tmp` anyone may write to, has nothing
+    /// written through it, and the session goes on, its heartbeat too.
+    #[test]
+    fn a_session_writes_through_nothing_put_in_its_way() {
+        let old = "for name in ferry-session.$$ ferry-session.$$.watch; do \
+                   ln -s \"$VICTIM/file\" \"$TMPDIR/$name\"; done\n";
+        for way in [
+            "ln -s \"$VICTIM/file\" \"$name\"",
+            "ln -s \"$VICTIM\" \"$name\"",
+            "ln -s \"$VICTIM/none\" \"$name\"",
+            "printf mine > \"$name\"",
+            "mkdir -m 777 \"$name\"",
+        ] {
+            let plant = format!(
+                "{old}for name in \"$TMPDIR/ferry-session.$tag.$$\"; do {way}; done\n\
+                 ln -s \"$VICTIM/file\" \"$VICTIM/activity\"\n"
+            );
+            by_each_shell(
+                &plant,
+                "ferry_watch /etc/passwd\nsay x \"$ferry_activity\"\nsay x \"$ferry_watchdog\"\n",
+                |shell, path, lines, said| {
+                    let what = format!("{shell}: {way}");
+                    assert_eq!(said, "", "{what}");
+                    let victim = path.join("victim");
+                    let file = std::fs::read_to_string(victim.join("file")).unwrap();
+                    assert_eq!(file, "precious", "{what}");
+                    assert_eq!(names(&victim), ["activity", "file"], "{what}");
+                    // What was put there is there still, and nothing else.
+                    assert_eq!(names(&path.join("tmp")).len(), 3, "{what}");
+                    let inside = format!("{}/", path.join("tmp").display());
+                    assert!(!lines[0].is_empty(), "{what}");
+                    assert!(!lines[0].starts_with(&inside), "{what}: {}", lines[0]);
+                    assert!(!lines[1].is_empty(), "{what}");
+                },
+            );
+        }
+    }
+
+    /// Where no directory can be made, a session goes on without what ends
+    /// it once the client goes silent, and says nothing of it.
+    #[test]
+    fn a_session_with_nowhere_to_write_goes_on() {
+        by_each_shell(
+            "mkdir() { return 1; }\n",
+            "ferry_watch /etc/passwd\nferry_unwatch\nsay x \"<$ferry_activity$ferry_watchdog>\"\n\
+             ferry_quiet\nsay x on\n",
+            |shell, path, lines, said| {
+                assert_eq!(said, "", "{shell}");
+                assert_eq!(lines, ["<>", "on"], "{shell}");
+                assert_eq!(names(&path.join("tmp")), [""; 0], "{shell}");
+                assert_eq!(names(&path.join("home")), [""; 0], "{shell}");
+            },
+        );
     }
 
     /// Once nothing comes from the client, a first session's watchdog ends
@@ -601,6 +769,8 @@ mod tests {
             "the session stayed though nothing came"
         );
         assert!(started.elapsed() >= Duration::from_secs(2));
+        let left = format!("ferry-session.t.{}", session.id());
+        assert!(!std::env::temp_dir().join(&left).exists(), "{left}");
     }
 
     /// A first session the client sends a line every beat stays; once its

@@ -174,7 +174,11 @@ See [Connections](architecture.md#connections) for its options.
   `ferry_become <ferry> monitor --tag <tag>`. With nothing else to send,
   the client sends a `:` every 5 seconds; the host's watchdog ends the
   session once it has heard nothing from the client for 30 seconds, a file
-  being uploaded growing counting as word from it.
+  being uploaded growing counting as word from it. What it counts is in a
+  directory the session makes for itself, mode 0700, in `$TMPDIR`, `/tmp` or
+  the home directory, the first that lets it: nothing another user puts at
+  its name is written through. Where none does, there is no watchdog until
+  the monitor is there.
 - **Uploading.** Where the host cannot download the release, or check its
   SHA-256, the client sends the upload's script, then the binary as it is,
   or, for a development build, a tar of its source, which the host's `cat`
