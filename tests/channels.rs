@@ -1,0 +1,365 @@
+//! Each channel to a host that does not open, or never gets through: the
+//! link to its monitor, a server's control connection, and each stream.
+//! Whichever it is, the transfer fails, saying why, and a Ctrl-C stops it
+//! meanwhile. Through a fake `ssh` that runs the command here, and gives
+//! `-W` a channel to what it names, as `tests/remote.rs`'s do, and counts
+//! the channels it opens.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test starts threads as it likes"
+)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process};
+
+/// How long a transfer may take to end, where nothing in it waits for a
+/// silence: far less than the design's, 30 s.
+const PATIENCE: Duration = Duration::from_secs(15);
+
+/// How many streams each transfer here has.
+const STREAMS: usize = 2;
+
+/// How a channel reaches what it is for: forwarded by SSH, or run as a
+/// joining process, with `--remote-join`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Forward,
+    Join,
+}
+
+/// Which sides are on a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sides {
+    Push,
+    Pull,
+    Between,
+}
+
+impl Sides {
+    /// How many channels a transfer opens: the link to each host's monitor,
+    /// then the control connection of each server there, then the streams,
+    /// one after another, each a channel to each host.
+    fn channels(self) -> usize {
+        (2 + STREAMS) * if self == Self::Between { 2 } else { 1 }
+    }
+
+    /// How many of those are links, which come first.
+    fn links(self) -> usize {
+        if self == Self::Between { 2 } else { 1 }
+    }
+
+    /// What a failure names the `n`th channel by: a stream's, with the
+    /// server it reaches, but between hosts, where the two `ssh`s of a
+    /// stream take their numbers in any order.
+    fn channel(self, n: usize) -> &'static str {
+        if n <= 2 * self.links() {
+            return "a channel";
+        }
+        match self {
+            Self::Push => "the stream's channel to the Destination on ",
+            Self::Pull => "the stream's channel to the Source on ",
+            Self::Between => "the stream's channel to the ",
+        }
+    }
+}
+
+/// A fake `ssh`, its master always up. The channels it opens are numbered
+/// from 1, as `channel.N` in `temp`. Those `FAKE_BAD` names, between
+/// spaces, or, once the file `bad` is there, every one from then on, do not
+/// open: with `FAKE_HOW=fail`, `ssh` says so, and ends, as it does where
+/// `sshd` refuses one; with `stick`, it waits for ever, as one that logs in
+/// again and asks for a password would.
+fn fake_ssh(temp: &Path) -> PathBuf {
+    let path = temp.join("fake-ssh");
+    // `--join`, as the script of a joining process is written: see
+    // `remote::shell::sh_command`.
+    let join: String = "--join".bytes().map(|b| format!("\\{b:03o}")).collect();
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             w=\nkind=session\n\
+             while [ \"$1\" != -- ]; do\n\
+             case \"$1\" in -W) w=$2; kind=channel; shift ;; -O|-G|-N) kind=other ;; esac\n\
+             shift\ndone\nshift 2\n\
+             if [ \"$kind\" = session ]; then case \"$1\" in *'{join}'*) kind=channel ;; esac; fi\n\
+             if [ \"$kind\" = channel ]; then\n\
+             n=1\nwhile ! mkdir \"{temp}/channel.$n\" 2>/dev/null; do n=$((n + 1)); done\n\
+             bad=\ncase \"$FAKE_BAD\" in *\" $n \"*) bad=1 ;; esac\n\
+             if [ -e \"{temp}/bad\" ]; then bad=1; fi\n\
+             if [ -n \"$bad\" ]; then\n\
+             if [ \"$FAKE_HOW\" = stick ]; then echo $$ >> \"{temp}/stuck\"; exec sleep 1000; fi\n\
+             echo \"channel $n: open failed: as a test asked\" >&2\nexit 255\n\
+             fi\nfi\n\
+             if [ -n \"$w\" ]; then exec {ferry} relay \"$w\"; fi\n\
+             exec sh -c \"$1\"\n",
+            temp = temp.display(),
+            ferry = env!("CARGO_BIN_EXE_ferry"),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A `ferry` under way, what it says going to `said`, in a directory of its
+/// own.
+struct Ferry {
+    temp: tempfile::TempDir,
+    child: Child,
+    what: String,
+}
+
+impl Ferry {
+    /// Starts a copy, or, with `watch`, a watch, over the fake `ssh`, its
+    /// channels `bad` not opening, as `how` says.
+    fn start(way: Way, sides: Sides, bad: &[usize], how: &str, silence: u64, watch: bool) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        fs::create_dir(path.join("home")).unwrap();
+        fs::create_dir(path.join("source")).unwrap();
+        fs::write(path.join("source/file"), "content").unwrap();
+        let (from, to) = (path.join("source/"), path.join("destination"));
+        let (from, to) = (from.display(), to.display());
+        let (from, to) = match sides {
+            Sides::Push => (from.to_string(), format!("host:{to}")),
+            Sides::Pull => (format!("host:{from}"), to.to_string()),
+            Sides::Between => (format!("host:{from}"), format!("other:{to}")),
+        };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ferry"));
+        command
+            .args(["copy", "--no-ui", "--remote-ferry"])
+            .arg(env!("CARGO_BIN_EXE_ferry"))
+            .args((way == Way::Join).then_some("--remote-join"))
+            .args(watch.then_some(["--watch", "0"]).into_iter().flatten())
+            .args([&from, &to])
+            .env("FERRY_SSH", fake_ssh(path))
+            .env("FERRY_HOME", path.join("home"))
+            .env("FERRY_TEST_STREAMS", STREAMS.to_string())
+            .env("FERRY_TEST_SILENCE", silence.to_string())
+            .env(
+                "FAKE_BAD",
+                bad.iter()
+                    .fold(" ".to_owned(), |bad, n| format!("{bad}{n} ")),
+            )
+            .env("FAKE_HOW", how)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(path.join("said")).unwrap());
+        let child = command.spawn().unwrap();
+        Self {
+            temp,
+            child,
+            what: format!("{sides:?} by {way:?}, channels {bad:?} {how}"),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.temp.path()
+    }
+
+    /// What it said so far.
+    fn said(&self) -> String {
+        fs::read_to_string(self.path().join("said")).unwrap_or_default()
+    }
+
+    /// Waits until `done` holds, or fails the test.
+    #[track_caller]
+    fn until(&mut self, what: &str, limit: Duration, mut done: impl FnMut(&mut Self) -> bool) {
+        let started = Instant::now();
+        while !done(self) {
+            if started.elapsed() > limit {
+                let said = self.said();
+                self.give_up();
+                panic!(
+                    "{}: {what}: not within {limit:?}; it said:\n{said}",
+                    self.what
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits for it to end.
+    #[track_caller]
+    fn ended(&mut self, limit: Duration) -> ExitStatus {
+        let mut ended = None;
+        self.until("it ends", limit, |ferry| {
+            ended = ferry.child.try_wait().unwrap();
+            ended.is_some()
+        });
+        ended.unwrap()
+    }
+
+    /// Ends what a test that fails leaves: twice, as a Ctrl-C forces it.
+    fn give_up(&mut self) {
+        let pid = Pid::from_raw(self.child.id() as i32).unwrap();
+        for _ in 0..2 {
+            let _ = kill_process(pid, Signal::INT);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.end_stuck();
+    }
+
+    /// The `ssh`s stuck that still run, which are ended.
+    fn end_stuck(&self) -> Vec<String> {
+        let stuck = fs::read_to_string(self.path().join("stuck")).unwrap_or_default();
+        stuck
+            .lines()
+            .filter(|pid| {
+                let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
+                kill_process(pid, Signal::KILL).is_ok()
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// How many channels it opened.
+    fn channels(&self) -> usize {
+        (1..)
+            .take_while(|n| self.path().join(format!("channel.{n}")).exists())
+            .count()
+    }
+}
+
+/// Runs `check` on each of `cases`, each in a thread of its own.
+fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(|| check(case));
+        }
+    });
+}
+
+const WAYS: [Way; 2] = [Way::Forward, Way::Join];
+const SIDES: [Sides; 3] = [Sides::Push, Sides::Pull, Sides::Between];
+
+/// Each way, each pair of sides, and each channel there is, but a link SSH
+/// forwards, which the monitor's port takes the place of.
+fn every_channel() -> Vec<(Way, Sides, usize)> {
+    let mut cases = Vec::new();
+    for way in WAYS {
+        for sides in SIDES {
+            let first = if way == Way::Forward {
+                sides.links()
+            } else {
+                0
+            } + 1;
+            cases.extend((first..=sides.channels()).map(|n| (way, sides, n)));
+        }
+    }
+    cases
+}
+
+/// As many channels open as the tests below take for all there are.
+#[test]
+fn a_transfer_opens_the_channels_counted_here() {
+    let cases: Vec<_> = WAYS
+        .iter()
+        .flat_map(|way| SIDES.map(|sides| (*way, sides)))
+        .collect();
+    each(&cases, |&(way, sides)| {
+        let mut ferry = Ferry::start(way, sides, &[], "fail", 30, false);
+        assert!(ferry.ended(PATIENCE).success(), "{}", ferry.said());
+        assert_eq!(ferry.channels(), sides.channels(), "{}", ferry.what);
+    });
+}
+
+/// Whichever channel does not open, the transfer fails at once, and says
+/// which: no server is waited for that waits for a stream never to come.
+#[test]
+fn a_channel_that_does_not_open_fails_the_transfer() {
+    each(&every_channel(), |&(way, sides, n)| {
+        let mut ferry = Ferry::start(way, sides, &[n], "fail", 30, false);
+        let status = ferry.ended(PATIENCE);
+        let said = ferry.said();
+        assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
+        let last = said.lines().last().unwrap_or_default();
+        let why = sides.channel(n);
+        assert!(last.contains(why), "{}: {said}", ferry.what);
+    });
+}
+
+/// Nor is anything waited for where neither host's stream opens.
+#[test]
+fn a_stream_that_opens_to_neither_host_fails_the_transfer() {
+    each(&WAYS, |&way| {
+        let mut ferry = Ferry::start(way, Sides::Between, &[5, 6], "fail", 30, false);
+        let status = ferry.ended(PATIENCE);
+        assert_eq!(status.code(), Some(1), "{}: {}", ferry.what, ferry.said());
+    });
+}
+
+/// A channel that neither opens nor fails, as an `ssh` that waits for a
+/// password, is given up on after the silence, and ended.
+#[test]
+fn a_channel_that_never_gets_through_is_given_up_on() {
+    each(&every_channel(), |&(way, sides, n)| {
+        let mut ferry = Ferry::start(way, sides, &[n], "stick", 3, false);
+        let status = ferry.ended(PATIENCE);
+        let said = ferry.said();
+        assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
+        let last = said.lines().last().unwrap_or_default();
+        assert!(last.contains("within 3 s"), "{}: {said}", ferry.what);
+        if n > sides.links() {
+            let why = sides.channel(n);
+            assert!(last.contains(why), "{}: {said}", ferry.what);
+        }
+        assert_eq!(ferry.end_stuck(), [""; 0], "{}: {said}", ferry.what);
+    });
+}
+
+/// One Ctrl-C stops a transfer while a channel does not get through,
+/// whichever it is, without waiting for the silence.
+#[test]
+fn a_ctrl_c_stops_a_transfer_whose_channel_does_not_get_through() {
+    each(&every_channel(), |&(way, sides, n)| {
+        let mut ferry = Ferry::start(way, sides, &[n], "stick", 30, false);
+        ferry.until("the channel sticks", PATIENCE, |ferry| {
+            ferry.path().join("stuck").exists()
+        });
+        // What is opened after it may be under way still.
+        std::thread::sleep(Duration::from_millis(300));
+        let pid = Pid::from_raw(ferry.child.id() as i32).unwrap();
+        kill_process(pid, Signal::INT).unwrap();
+        let status = ferry.ended(Duration::from_secs(8));
+        let said = ferry.said();
+        assert_eq!(status.code(), Some(130), "{}: {said}", ferry.what);
+        assert_eq!(ferry.end_stuck(), [""; 0], "{}: {said}", ferry.what);
+    });
+}
+
+/// A watch whose next round cannot open its channels ends, and says why,
+/// rather than stand there copying nothing.
+#[test]
+fn a_watch_whose_round_cannot_open_a_channel_ends() {
+    let cases = [
+        (Way::Forward, "fail", 30),
+        (Way::Join, "fail", 30),
+        (Way::Join, "stick", 3),
+    ];
+    each(&cases, |&(way, how, silence)| {
+        let mut ferry = Ferry::start(way, Sides::Push, &[], how, silence, true);
+        let copied = |ferry: &mut Ferry, what: &str| {
+            fs::read(ferry.path().join("destination/file"))
+                .is_ok_and(|read| read == what.as_bytes())
+        };
+        ferry.until("the first round", PATIENCE, |ferry| {
+            copied(ferry, "content")
+        });
+        fs::write(ferry.path().join("bad"), "").unwrap();
+        fs::write(ferry.path().join("source/file"), "changed, and longer").unwrap();
+        let status = ferry.ended(PATIENCE);
+        let said = ferry.said();
+        assert_eq!(status.code(), Some(1), "{}: {said}", ferry.what);
+        assert!(said.contains("channel"), "{}: {said}", ferry.what);
+        assert_eq!(ferry.end_stuck(), [""; 0], "{}: {said}", ferry.what);
+    });
+}

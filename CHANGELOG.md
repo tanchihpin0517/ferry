@@ -15,6 +15,17 @@ version, with its date, as `## [0.15.0] - 2026-11-01`, and start a new
 
 ## [Unreleased]
 
+### Fixed
+
+- **A transfer whose channel to a host does not open fails, and says which
+  channel, where it waited for ever.** A server waited without end for a
+  stream that `sshd` refused, or for one whose `ssh` waited for a password
+  of its own, as with `--remote-join` past `sshd`'s `MaxSessions`, and one
+  Ctrl-C did not end it. One refused now fails the transfer at once; one
+  that neither opens nor fails, after 30 seconds; and one Ctrl-C stops it
+  meanwhile. A round of `--watch` that meets one ends the watch, as any
+  failure does.
+
 ## [0.24.0] - 2026-11-20
 
 ### Changed

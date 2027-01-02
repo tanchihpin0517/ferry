@@ -73,6 +73,8 @@ impl Item {
             Report::Transferring(files) => Self::Transferring(files),
             Report::Deleted(paths) => Self::Deleted(paths),
             Report::Failed(_)
+            | Report::Joined
+            | Report::Started
             | Report::Done
             | Report::Profile(_)
             | Report::Snapshot(_)

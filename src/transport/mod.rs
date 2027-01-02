@@ -253,7 +253,7 @@ impl Transport {
         let (lifeline, stderr) = lifeline::pair().context("start the server")?;
         let mut command = self.command(script);
         command.process_group(0);
-        let mut wire = carried(command, stderr, worker, Role::Worker, "its process")?;
+        let (mut wire, _) = carried(command, stderr, worker, Role::Worker, "its process")?;
         let child = wire.take_carrier().expect("a process");
         // What its stream carried, it tells the client on its control
         // connection too, which counts that.
@@ -278,7 +278,7 @@ impl Transport {
     /// Liveness from now on.
     pub fn first_session(&self, script: &str, tag: &str) -> Result<FirstSession> {
         let name = format!("the session on {}", self.place());
-        let wire = carried(
+        let (wire, _) = carried(
             self.command(script),
             Stdio::inherit(),
             self.link(),
@@ -298,15 +298,20 @@ impl Transport {
     /// Done once the far end has written the start mark: what listens
     /// answers one that came straight, or gave the secret, with it, and a
     /// joining process writes it as it starts, after what the shell printed.
-    /// One SSH would not forward fails with [`NotForwarded`]. What carries
-    /// it is a scope of `under`'s, `name`d.
+    /// One SSH would not forward fails with [`NotForwarded`]; one on which
+    /// the mark does not come within the silence fails too, and is ended, as
+    /// where `ssh` waits for a password. What carries
+    /// it is a scope of `under`'s, `name`d, and is ended with it, until the
+    /// mark comes.
     fn connect(&self, reach: &Reach, under: &Node, name: &str) -> Result<Wire> {
-        let mut wire = match reach {
+        let (mut wire, carrier) = match reach {
             Reach::Socket(socket) => self.straight(socket, under, name)?,
             Reach::Port { number, secret } => self.to_port(*number, secret, under, name)?,
             Reach::Join(join) => self.joining(join, under, name)?,
         };
         let join = matches!(reach, Reach::Join(_));
+        let silence = crate::monitor::Timing::wanted().silence;
+        wire.within(Some(silence));
         let skipped = match start::skip(&mut wire) {
             Ok(skipped) => skipped,
             // Closed by the far end before what was written to it was read:
@@ -315,6 +320,14 @@ impl Transport {
                 before: Vec::new(),
                 found: false,
             },
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                wire.end();
+                bail!(
+                    "{}: a channel did not open within {} s",
+                    self.place(),
+                    silence.as_secs()
+                );
+            }
             Err(error) => {
                 wire.end();
                 return Err(error)
@@ -330,6 +343,10 @@ impl Transport {
                 (Self::Ssh(_), false) => return Err(NotForwarded.into()),
                 _ => bail!("{}: a channel ended before it started", self.place()),
             }
+        }
+        wire.within(None);
+        if let Some(carrier) = carrier {
+            carrier.through();
         }
         Ok(wire)
     }
@@ -376,58 +393,59 @@ impl Transport {
     }
 
     /// A wire over the SSH connection, or on this machine, that reaches the
-    /// server's socket straight, its first byte written.
-    fn straight(&self, socket: &str, under: &Node, name: &str) -> Result<Wire> {
-        let mut wire = match self {
+    /// server's socket straight, its first byte written; and what carries
+    /// it, if a process does.
+    fn straight(&self, socket: &str, under: &Node, name: &str) -> Result<(Wire, Option<Node>)> {
+        let (mut wire, carrier) = match self {
             Self::Local(_) => {
                 let stream =
                     UnixStream::connect(socket).with_context(|| format!("connect to {socket}"))?;
-                Wire::socket(stream, &under.scope().child()?)?
+                (Wire::socket(stream, &under.scope().child()?)?, None)
             }
-            Self::Ssh(held) => carried(
-                held.ssh.forward(socket),
-                Stdio::inherit(),
-                under,
-                Role::Carrier,
-                name,
-            )?,
+            Self::Ssh(held) => channel(held.ssh.forward(socket), under, name)?,
         };
         // A wire that did not get through may close before this is written;
         // that is found, and said, as its start mark is waited for.
         let _ = wire.write_all(&[STRAIGHT]);
-        Ok(wire)
+        Ok((wire, carrier))
     }
 
     /// A wire over the SSH connection, or on this machine, that reaches a
-    /// port on loopback, the secret it wants written.
-    fn to_port(&self, number: u16, secret: &str, under: &Node, name: &str) -> Result<Wire> {
-        let mut wire = match self {
+    /// port on loopback, the secret it wants written; and what carries it,
+    /// if a process does.
+    fn to_port(
+        &self,
+        number: u16,
+        secret: &str,
+        under: &Node,
+        name: &str,
+    ) -> Result<(Wire, Option<Node>)> {
+        let (mut wire, carrier) = match self {
             Self::Local(_) => {
                 let stream = TcpStream::connect(("127.0.0.1", number))
                     .with_context(|| format!("connect to port {number}"))?;
-                Wire::tcp(stream, &under.scope().child()?)?
+                (Wire::tcp(stream, &under.scope().child()?)?, None)
             }
-            Self::Ssh(held) => carried(
+            Self::Ssh(held) => channel(
                 held.ssh.forward(&format!("127.0.0.1:{number}")),
-                Stdio::inherit(),
                 under,
-                Role::Carrier,
                 name,
             )?,
         };
         // As with one straight to a socket: one that did not get through is
         // found as its start mark is waited for.
         let _ = wire.write_all(secret.as_bytes());
-        Ok(wire)
+        Ok((wire, carrier))
     }
 
-    /// A wire over the SSH connection, or on this machine, that runs `join`.
-    fn joining(&self, join: &str, under: &Node, name: &str) -> Result<Wire> {
+    /// A wire over the SSH connection, or on this machine, that runs `join`,
+    /// and what carries it.
+    fn joining(&self, join: &str, under: &Node, name: &str) -> Result<(Wire, Option<Node>)> {
         let command = match self {
             Self::Local(_) => self.command(join),
             Self::Ssh(held) => held.ssh.script(join),
         };
-        carried(command, Stdio::inherit(), under, Role::Carrier, name)
+        channel(command, under, name)
     }
 }
 
@@ -476,9 +494,16 @@ pub enum Opens {
     Joining,
 }
 
+/// Starts `command`, a channel to what listens at the far end, as
+/// [`carried`]: it is not through until it is told so.
+fn channel(command: Command, under: &Node, name: &str) -> Result<(Wire, Option<Node>)> {
+    let (wire, carrier) = carried(command, Stdio::inherit(), under, Role::Channel, name)?;
+    Ok((wire, Some(carrier)))
+}
+
 /// Starts `command`, whose input and output are the wire to a program at
-/// the far end, the process carrying it: what it reads and writes is a
-/// scope of the client's monitor under `under`, in the role it has,
+/// the far end, the process carrying it, which is given as well, as the
+/// client's monitor has it: what it reads and writes is a scope of the client's monitor under `under`, in the role it has,
 /// `name`d, so that its waits end as that does: a server whose SSH
 /// connection is gone is let go of without waiting for its pipe to end, as
 /// a ControlMaster that stopped answering still holds the pipe's other end,
@@ -489,7 +514,7 @@ fn carried(
     under: &Node,
     role: Role,
     name: &str,
-) -> Result<Wire> {
+) -> Result<(Wire, Node)> {
     let child = Child::spawn(
         command
             .stdin(Stdio::piped())
@@ -498,8 +523,8 @@ fn carried(
         Some(under.told()),
     )
     .with_context(|| format!("start {:?}", command.get_program()))?;
-    let scope = under.process(&child, role, name)?.scope().clone();
-    Ok(Wire::carried(child, &scope)?)
+    let carrier = under.process(&child, role, name)?;
+    Ok((Wire::carried(child, carrier.scope())?, carrier))
 }
 
 /// Opens the SSH connection: quietly first, which needs nothing typed with a
@@ -1015,7 +1040,19 @@ impl Program {
     fn wait(&mut self) -> Result<ExitStatus> {
         match self {
             Self::Child(child) => Ok(child.wait()),
-            Self::Launched { carrier, launched } => launched.wait(carrier),
+            Self::Launched { carrier, launched } => launched.wait(carrier, None),
+        }
+    }
+
+    /// As [`Program::wait`], of one whose connection ended: a monitor that
+    /// does not say how it ended within the silence never will, as where the
+    /// connection ended before the monitor was asked to start it.
+    fn ended_soon(&mut self) -> Result<ExitStatus> {
+        match self {
+            Self::Child(child) => Ok(child.wait()),
+            Self::Launched { carrier, launched } => {
+                launched.wait(carrier, Some(crate::monitor::Timing::wanted().silence))
+            }
         }
     }
 }
@@ -1110,7 +1147,7 @@ impl ControlConnection {
         let skipped = |before: &[u8]| say_skipped(place, before);
         let welcome = match handshake::client_handshake(wire, hello.clone(), skipped) {
             Err(error) if error.is::<handshake::Closed>() => {
-                return match self.program.wait() {
+                return match self.program.ended_soon() {
                     Ok(status) => bail!("the server did not start ({status})"),
                     Err(error) => Err(error.context("the server did not start")),
                 };

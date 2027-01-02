@@ -329,8 +329,11 @@ impl Monitor {
                     Ok(Message::NotStarted { id, reason }) => (id, Err(reason)),
                     _ => continue,
                 };
-                if let (Some(worker), Ok((status, _))) = (worker(id), &ended) {
-                    worker.ended(*status);
+                if let Some(worker) = worker(id) {
+                    match &ended {
+                        Ok((status, _)) => worker.ended(*status),
+                        Err(_) => worker.not_started(),
+                    }
                 }
                 said.state
                     .lock()
@@ -401,7 +404,7 @@ impl Monitor {
         };
         let mut output = Vec::new();
         let _ = wire.read_to_end(&mut output);
-        let ended = launched.ended(&mut carrier);
+        let ended = launched.ended(&mut carrier, Some(Timing::wanted().silence));
         // What carries its connection ends as the connection has: waited
         // for, unless the host is lost meanwhile.
         if let Some(carrier) = &carrier {
@@ -520,9 +523,14 @@ pub struct Launched {
 impl Launched {
     /// Waits until the monitor says how it ended. Should the monitor be
     /// gone first, as when its SSH connection dropped, `carrier`, what
-    /// carries its connection, says why.
-    pub(super) fn wait(&self, carrier: &mut Option<Child>) -> Result<ExitStatus> {
-        self.ended(carrier)?
+    /// carries its connection, says why. Given `within`, the monitor is to
+    /// say so by then, or it never will, and its end is waited for no more.
+    pub(super) fn wait(
+        &self,
+        carrier: &mut Option<Child>,
+        within: Option<Duration>,
+    ) -> Result<ExitStatus> {
+        self.ended(carrier, within)?
             .map(|(status, _)| status)
             .map_err(|reason| anyhow!("it could not be started: {reason}"))
     }
@@ -532,8 +540,10 @@ impl Launched {
     fn ended(
         &self,
         carrier: &mut Option<Child>,
+        within: Option<Duration>,
     ) -> Result<std::result::Result<(ExitStatus, Vec<u8>), String>> {
         let said = &self.monitor.said;
+        let due = within.map(|within| (Instant::now() + within, within));
         let mut state = said.state.lock().expect("not poisoned");
         loop {
             if let Some(ended) = state.ended.remove(&self.id) {
@@ -543,7 +553,26 @@ impl Launched {
                 drop(state);
                 return Err(self.gone(carrier));
             }
-            state = said.changed.wait(state).expect("not poisoned");
+            let Some((due, within)) = due else {
+                state = said.changed.wait(state).expect("not poisoned");
+                continue;
+            };
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if let Some(worker) = state.workers.get(&self.id) {
+                    worker.not_started();
+                }
+                bail!(
+                    "Ferry's monitor on {} did not say how it ended within {} s",
+                    self.monitor.place,
+                    within.as_secs()
+                );
+            }
+            state = said
+                .changed
+                .wait_timeout(state, left)
+                .expect("not poisoned")
+                .0;
         }
     }
 

@@ -158,7 +158,7 @@ impl Streams {
                     Some(worker.told()),
                 )
                 .with_context(|| format!("start {:?}", command.get_program()))?;
-                worker.process(&child, Role::Carrier, "the stream's channel")?;
+                worker.process(&child, Role::Stream, "the stream's channel")?;
                 self.carriers.push(child);
                 Ok(())
             }
